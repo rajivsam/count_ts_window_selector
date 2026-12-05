@@ -82,11 +82,11 @@ print(result["suitability_status"])
 print(result["accepted_windows"])
 ```
 
-## Single-stage full-range analysis
+## Diagnostic full-range analysis
 
-Set `horizon_window=None` to evaluate the complete aligned dataset range. The
-result reports the evaluation mode, retains every accepted candidate, and
-deterministically ranks them for a single selected window:
+Set `horizon_window=None` to inspect the complete aligned active-period range.
+The result's `selected_window` is a diagnostic ranking only. It is not the final
+micro-window recommendation for the macro-first workflow:
 
 ```python
 from count_ts_window_selector import (
@@ -124,9 +124,9 @@ if selected is not None:
 ```
 
 `selected_window` is ranked by dispersion deviation from 1, confidence-band
-width, and window length. If no full-range candidate is accepted and
-overdispersion is observed, diagnostics recommend the bounded two-stage
-workflow rather than treating the failure as an invalid input.
+width, and window length. It is diagnostic only. The final recommendation selects
+a macro duration and one concrete block first, then batches that block by day and
+ranks micro-widths using pooled Fano evidence from those daily batches.
 
 The selected-window TSEDA CSV is saved with `window_midpoint` and
 `arrival_intensity` columns. The midpoint represents the temporal center of
@@ -180,26 +180,64 @@ Apply a separate, explicit recommendation rule to the comparison table:
 ```python
 from count_ts_window_selector import (
     HorizonRecommendationConfig,
+    MicroWindowRecommendationConfig,
     recommend_optimal_horizon,
+    recommend_optimal_micro_window,
 )
 
-recommendation = recommend_optimal_horizon(
+horizon_recommendation = recommend_optimal_horizon(
     summaries,
     config=HorizonRecommendationConfig(
         min_valid_horizon_proportion=0.80,
         min_valid_horizons=10,
+        min_poisson_acceptance_rate=0.80,
         acceptance_rate_tolerance=0.02,
         prefer_shorter_horizon=True,
     ),
 )
-print(recommendation["recommended_horizon"])
-print(recommendation["candidate_audit"])
+micro_recommendation = recommend_optimal_micro_window(
+    horizon_recommendation,
+    config=MicroWindowRecommendationConfig(prefer_shorter_window=True),
+)
+print(horizon_recommendation["recommended_horizon"])
+print(horizon_recommendation["recommended_start_date"])
+print(micro_recommendation["recommended_window"])
 ```
 
-Tuning only compares horizons; recommendation is deliberately a separate
-stateless operation. If no candidate passes the reliability gates, the
-recommended horizon is `None` and the per-candidate audit identifies the
-failed observed-versus-required thresholds.
+Macro recommendation selects a reliable duration and one concrete block of
+that duration. Micro recommendation partitions the block into daily active
+batches and pools their complete micro-window counts for one Fano test per
+candidate width. No observations from other blocks enter that pooled test. If
+either stage fails, its recommended value is `None`; no fallback selection is made.
+
+## Rolling H/W re-estimation
+
+At every start date, evaluate all candidate macro and micro windows. Select the
+narrowest Fano-compatible micro-window, then apply the configured horizon
+preference among the macro candidates supporting that width:
+
+```python
+from count_ts_window_selector import RollingWindowConfig, roll_macro_window
+
+increments = roll_macro_window(
+    "data/london-fire-brigade_timestamp_events.csv",
+    candidate_windows=[1, 2, 3],
+    candidate_horizons=["3 days", "7 days", "14 days"],
+    active_window=("08:00", "20:00"),
+    start_date="2024-01-07",
+    rolling_config=RollingWindowConfig(
+        roll_step="1 day",
+        max_increments=2,
+        prefer_shorter_horizon=True,
+    ),
+)
+```
+
+Each result contains its independently selected macro block, micro-window,
+pooled diagnostics, and `daily_table`. Neither H nor W is carried forward as an
+authoritative answer. Both are re-estimated from the new data after the configured
+roll step. Overlapping increment tables remain separate and are not treated as
+independent observations.
 
 ## Daily tabular export
 
@@ -245,5 +283,7 @@ This writes `window_midpoint,arrival_intensity`. The midpoint is the center of e
 ```bash
 uv run count-ts-window-selector 12 10 9 11 13 8 14 11 10 9 --candidate-window 5 --candidate-window 10 --candidate-window 15
 ```
+
+A fully active calendar day should be supplied as `active_window=("00:00", "24:00")`. The explicit `24:00` end avoids ambiguity with a circular midnight-crossing interval.
 
 The package is intended for non-hurdle, Poisson-like count processes. Sparse or zero-heavy data should be addressed with hurdle or zero-inflated models instead.

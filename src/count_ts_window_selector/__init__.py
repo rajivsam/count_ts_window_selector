@@ -23,6 +23,8 @@ __all__ = [
     "ActiveWindowConfig",
     "WindowSelectionConfig",
     "HorizonRecommendationConfig",
+    "MicroWindowRecommendationConfig",
+    "RollingWindowConfig",
     "select_active_window",
     "check_data_suitability",
     "filter_candidate_windows",
@@ -39,6 +41,8 @@ __all__ = [
     "plot_arrival_intensity",
     "tune_horizon_windows",
     "recommend_optimal_horizon",
+    "recommend_optimal_micro_window",
+    "roll_macro_window",
     "build_daily_window_table",
     "teseda_export",
     "main",
@@ -124,6 +128,7 @@ class HorizonRecommendationConfig:
 
     min_valid_horizon_proportion: float = 0.80
     min_valid_horizons: int = 10
+    min_poisson_acceptance_rate: float = 0.80
     acceptance_rate_tolerance: float = 0.02
     prefer_shorter_horizon: bool = True
 
@@ -132,8 +137,38 @@ class HorizonRecommendationConfig:
             raise ValueError("min_valid_horizon_proportion must be in (0, 1].")
         if self.min_valid_horizons <= 0:
             raise ValueError("min_valid_horizons must be positive.")
+        if not 0.0 < self.min_poisson_acceptance_rate <= 1.0:
+            raise ValueError("min_poisson_acceptance_rate must be in (0, 1].")
         if self.acceptance_rate_tolerance < 0:
             raise ValueError("acceptance_rate_tolerance must be non-negative.")
+
+
+@dataclass(frozen=True)
+class MicroWindowRecommendationConfig:
+    """Policy for choosing among Fano-accepted micro-window candidates."""
+
+    prefer_shorter_window: bool = True
+
+
+@dataclass(frozen=True)
+class RollingWindowConfig:
+    """Control advancement and macro tie-breaking for rolling evaluations."""
+
+    roll_step: timedelta | str = "1 day"
+    max_increments: int | None = None
+    prefer_shorter_horizon: bool = True
+
+    def __post_init__(self) -> None:
+        step = _coerce_duration(
+            self.roll_step,
+            parameter="roll_step",
+            numeric_unit="days",
+        )
+        step_days = step.total_seconds() / 86400.0
+        if not step_days.is_integer():
+            raise ValueError("roll_step must contain a whole number of calendar days.")
+        if self.max_increments is not None and self.max_increments <= 0:
+            raise ValueError("max_increments must be positive when supplied.")
 
 
 def _coerce_count_series(series: Sequence[float] | Iterable[float] | np.ndarray) -> np.ndarray:
@@ -381,20 +416,33 @@ def _coerce_duration(
         result = timedelta(seconds=float(value) * multiplier)
     elif isinstance(value, str):
         match = _DURATION_PATTERN.fullmatch(value)
-        if match is None:
+        timedelta_match = re.fullmatch(
+            r"\s*(?P<days>\d+) days?, (?P<hours>\d{1,2}):(?P<minutes>\d{2}):(?P<seconds>\d{2}(?:\.\d+)?)\s*",
+            value,
+            re.IGNORECASE,
+        )
+        if timedelta_match is not None:
+            result = timedelta(
+                days=int(timedelta_match.group("days")),
+                hours=int(timedelta_match.group("hours")),
+                minutes=int(timedelta_match.group("minutes")),
+                seconds=float(timedelta_match.group("seconds")),
+            )
+        elif match is not None:
+            amount = float(match.group("value"))
+            unit_text = (match.group("unit") or numeric_unit).lower()
+            if unit_text.startswith("d"):
+                result = timedelta(days=amount)
+            elif unit_text.startswith("h"):
+                result = timedelta(hours=amount)
+            elif unit_text.startswith("m"):
+                result = timedelta(minutes=amount)
+            else:
+                result = timedelta(seconds=amount)
+        else:
             raise ValueError(
                 f"{parameter} must be a timedelta or a value such as '14 days', '2h', or '30m'."
             )
-        amount = float(match.group("value"))
-        unit_text = (match.group("unit") or numeric_unit).lower()
-        if unit_text.startswith("d"):
-            result = timedelta(days=amount)
-        elif unit_text.startswith("h"):
-            result = timedelta(hours=amount)
-        elif unit_text.startswith("m"):
-            result = timedelta(minutes=amount)
-        else:
-            result = timedelta(seconds=amount)
     else:
         raise TypeError(f"{parameter} must be a timedelta, number, or duration string.")
 
@@ -479,7 +527,7 @@ def _coerce_time_of_day(value: time | str, *, parameter: str) -> time:
 
 def _coerce_active_window(
     active_window: Sequence[time | str] | Mapping[str, time | str],
-) -> tuple[time, time]:
+) -> tuple[time, time, float, str]:
     if isinstance(active_window, Mapping):
         if "start" not in active_window or "end" not in active_window:
             raise ValueError("active_window must provide 'start' and 'end' values.")
@@ -489,12 +537,13 @@ def _coerce_active_window(
             raise ValueError("active_window must contain exactly a start and end time.")
         raw_start, raw_end = active_window
     start = _coerce_time_of_day(raw_start, parameter="active_window start")
-    end = _coerce_time_of_day(raw_end, parameter="active_window end")
-    start_seconds = start.hour * 3600 + start.minute * 60 + start.second + start.microsecond / 1e6
-    end_seconds = end.hour * 3600 + end.minute * 60 + end.second + end.microsecond / 1e6
+    end_is_next_midnight = isinstance(raw_end, str) and raw_end.strip() in {"24:00", "24:00:00"}
+    end = time.min if end_is_next_midnight else _coerce_time_of_day(raw_end, parameter="active_window end")
+    start_seconds = _time_of_day_seconds(start)
+    end_seconds = 86400.0 if end_is_next_midnight else _time_of_day_seconds(end)
     if end_seconds <= start_seconds:
-        raise ValueError("Circular active windows that cross midnight are not supported.")
-    return start, end
+        raise ValueError("Circular active windows that cross midnight are not supported; use 24:00 for a full-day end.")
+    return start, end, end_seconds, "24:00" if end_is_next_midnight else _time_label(end)
 
 
 def _time_label(value: time) -> str:
@@ -504,17 +553,22 @@ def _time_label(value: time) -> str:
 def _active_window_mapping(
     active_window: Sequence[time | str] | Mapping[str, time | str],
 ) -> dict[str, str | bool | float]:
-    start, end = _coerce_active_window(active_window)
+    start, _, end_seconds, end_label = _coerce_active_window(active_window)
     return {
         "start": _time_label(start),
-        "end": _time_label(end),
-        "duration_seconds": _time_of_day_seconds(end) - _time_of_day_seconds(start),
+        "end": end_label,
+        "duration_seconds": end_seconds - _time_of_day_seconds(start),
         "half_open": True,
     }
 
 
 def _time_of_day_seconds(value: time) -> float:
     return value.hour * 3600 + value.minute * 60 + value.second + value.microsecond / 1e6
+
+
+def _period_label(start: datetime, end: datetime) -> str:
+    end_label = "24:00" if end.date() > start.date() else end.strftime("%H:%M")
+    return f"{start:%H:%M}-{end_label}"
 
 
 def select_active_window(
@@ -606,7 +660,7 @@ def select_active_window(
         duration_seconds = (end_slot - start_slot) * resolution_seconds
         candidate = {
             "start": _time_label((datetime.min + timedelta(seconds=start_slot * resolution_seconds)).time()),
-            "end": _time_label((datetime.min + timedelta(seconds=end_slot * resolution_seconds)).time()),
+            "end": "24:00" if end_slot == slots_per_day else _time_label((datetime.min + timedelta(seconds=end_slot * resolution_seconds)).time()),
             "start_slot": start_slot,
             "end_slot_exclusive": end_slot,
             "duration_seconds": duration_seconds,
@@ -872,7 +926,7 @@ def extract_active_horizon(
 
     if boundary_policy not in {"error", "truncate"}:
         raise ValueError("boundary_policy must be either 'error' or 'truncate'.")
-    active_start, active_end = _coerce_active_window(active_window)
+    active_start, active_end, active_end_seconds, active_end_label = _coerce_active_window(active_window)
     resolution = _coerce_duration(
         base_resolution,
         parameter="base_resolution",
@@ -880,7 +934,6 @@ def extract_active_horizon(
     )
     resolution_seconds = resolution.total_seconds()
     active_start_seconds = _time_of_day_seconds(active_start)
-    active_end_seconds = _time_of_day_seconds(active_end)
     duration_seconds = active_end_seconds - active_start_seconds
     if duration_seconds % resolution_seconds != 0:
         raise ValueError("active_window must align to whole base-resolution intervals.")
@@ -977,14 +1030,18 @@ def extract_active_horizon(
         "evaluation_mode": "full_available_range" if horizon is None else "horizon_scoped",
         "active_window": {
             "start": _time_label(active_start),
-            "end": _time_label(active_end),
+            "end": active_end_label,
             "duration_seconds": duration_seconds,
             "half_open": True,
         },
         "start_date": datetime.combine(actual_start_date, active_start).isoformat(timespec="seconds"),
-        "end_date": datetime.combine(actual_end_date - timedelta(days=1), active_end).isoformat(timespec="seconds"),
+        "end_date": (
+            datetime.combine(actual_end_date - timedelta(days=1), active_end).isoformat(timespec="seconds")
+            if active_end_seconds < 86400
+            else datetime.combine(actual_end_date, time.min).isoformat(timespec="seconds")
+        ),
         "requested_start_date": datetime.combine(requested_start_date, active_start).isoformat(timespec="seconds"),
-        "requested_end_date": datetime.combine(requested_end_date, active_end).isoformat(timespec="seconds"),
+        "requested_end_date": datetime.combine(requested_end_date, active_end).isoformat(timespec="seconds") if active_end_seconds < 86400 else datetime.combine(requested_end_date + timedelta(days=1), time.min).isoformat(timespec="seconds"),
         "horizon_window": str(horizon) if horizon is not None else None,
         "horizon_window_days": len(included_dates),
         "evaluation_duration": str(active_duration * len(included_dates)),
@@ -1073,7 +1130,7 @@ def evaluate_horizon(
         requested_candidates.append(window_size)
 
     slots_per_day = int(horizon["active_slots_per_day"])
-    active_start, _ = _coerce_active_window(active_window)
+    active_start, _, _, _ = _coerce_active_window(active_window)
     resolution_seconds = float(horizon["base_resolution_seconds"])
     valid_candidates: list[int] = []
     rejected_candidates: list[dict[str, Any]] = []
@@ -1142,7 +1199,7 @@ def evaluate_horizon(
                 seconds=index * window_size * resolution_seconds
             )
             label_end = label_start + timedelta(seconds=window_size * resolution_seconds)
-            labels.append(f"{label_start:%H:%M}-{label_end:%H:%M}")
+            labels.append(_period_label(label_start, label_end))
         candidates.append(
             {
                 "window_size": int(window_size),
@@ -1285,7 +1342,7 @@ def build_arrival_intensity_series(
     normalizer = window_duration_seconds / rate_units[rate_unit]
     daily_counts = np.asarray(horizon["daily_counts"], dtype=float)
     rows: list[dict[str, Any]] = []
-    active_start, _ = _coerce_active_window(active_window)
+    active_start, _, _, _ = _coerce_active_window(active_window)
     for date_index, day_value in enumerate(horizon["included_dates"]):
         day = date.fromisoformat(day_value)
         complete_counts = daily_counts[date_index, : windows_per_day * int(window_size)].reshape(
@@ -1301,7 +1358,7 @@ def build_arrival_intensity_series(
                     "window_end": (start + timedelta(seconds=window_duration_seconds)).isoformat(timespec="seconds"),
                     "window_midpoint": (start + timedelta(seconds=window_duration_seconds / 2.0)).isoformat(timespec="seconds"),
                     "arrival_intensity": float(count / normalizer),
-                    "active_period_label": f"{start:%H:%M}-{start + timedelta(seconds=window_duration_seconds):%H:%M}",
+                    "active_period_label": _period_label(start, start + timedelta(seconds=window_duration_seconds)),
                 }
             )
     return {
@@ -1365,7 +1422,7 @@ def save_tseda_arrival_intensity_series(
     destination = Path(output_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open("w", newline="") as handle:
-        writer = csv.writer(handle)
+        writer = csv.writer(handle, lineterminator="\n")
         writer.writerow(["window_midpoint", "arrival_intensity"])
         for row in summary["rows"]:
             writer.writerow([row["window_midpoint"], row["arrival_intensity"]])
@@ -1624,6 +1681,14 @@ def recommend_optimal_horizon(
                     "required": "not null",
                 }
             )
+        elif acceptance_rate < config.min_poisson_acceptance_rate:
+            failures.append(
+                {
+                    "gate": "min_poisson_acceptance_rate",
+                    "observed": acceptance_rate,
+                    "required": config.min_poisson_acceptance_rate,
+                }
+            )
         if valid_proportion is None or valid_proportion < config.min_valid_horizon_proportion:
             failures.append(
                 {
@@ -1668,6 +1733,9 @@ def recommend_optimal_horizon(
             "recommended_horizon": None,
             "rule_config": asdict(config),
             "selected_metrics": None,
+            "selected_block": None,
+            "recommended_start_date": None,
+            "recommended_end_date": None,
             "candidate_audit": audit,
             "diagnostics": {
                 "status": "no_reliable_candidate",
@@ -1736,6 +1804,9 @@ def recommend_optimal_horizon(
             "recommended_horizon": None,
             "rule_config": asdict(config),
             "selected_metrics": None,
+            "selected_block": None,
+            "recommended_start_date": None,
+            "recommended_end_date": None,
             "candidate_audit": audit,
             "diagnostics": {
                 "status": "no_rankable_candidate",
@@ -1770,8 +1841,59 @@ def recommend_optimal_horizon(
             }
         )
 
+    accepted_blocks = list(selected.get("accepted_results") or [])
+    ranked_blocks = []
+    for block in accepted_blocks:
+        ranked_window = block.get("selected_window")
+        if ranked_window is None:
+            accepted = block.get("accepted_windows") or []
+            ranked_accepted = rank_accepted_windows(accepted)
+            ranked_window = ranked_accepted[0] if ranked_accepted else None
+        if ranked_window is not None:
+            ranked_blocks.append(
+                (
+                    abs(float(ranked_window["fano_factor"]) - 1.0),
+                    float(ranked_window["confidence_band_width"]),
+                    str(block.get("start_date") or ""),
+                    block,
+                )
+            )
+    ranked_blocks.sort(key=lambda item: item[:3])
+    selected_block = ranked_blocks[0][3] if ranked_blocks else None
+
+    if selected_block is None:
+        selected_audit.update(
+            {
+                "outcome": "rejected",
+                "stage": "concrete_block_selection",
+                "failures": [
+                    {
+                        "gate": "accepted_concrete_block_available",
+                        "observed": 0,
+                        "required": 1,
+                    }
+                ],
+            }
+        )
+        return {
+            "recommended_horizon": None,
+            "recommended_start_date": None,
+            "recommended_end_date": None,
+            "selected_block": None,
+            "rule_config": asdict(config),
+            "selected_metrics": None,
+            "candidate_audit": audit,
+            "diagnostics": {
+                "status": "no_concrete_accepted_block",
+                "ranked_candidates": [candidate["horizon_window"] for candidate, _, _ in ranked],
+            },
+        }
+
     return {
         "recommended_horizon": selected["horizon_window"],
+        "recommended_start_date": selected_block["start_date"],
+        "recommended_end_date": selected_block["end_date"],
+        "selected_block": selected_block,
         "rule_config": asdict(config),
         "selected_metrics": selected,
         "candidate_audit": audit,
@@ -1784,6 +1906,339 @@ def recommend_optimal_horizon(
             ],
         },
     }
+
+
+def recommend_optimal_micro_window(
+    horizon_recommendation: Mapping[str, Any],
+    *,
+    config: MicroWindowRecommendationConfig | None = None,
+) -> dict[str, Any]:
+    """Rank pooled Fano candidates within one concrete selected H* block."""
+
+    if config is None:
+        config = MicroWindowRecommendationConfig()
+    recommended_macro_window = horizon_recommendation.get("recommended_horizon")
+    selected_block = dict(horizon_recommendation.get("selected_block") or {})
+    if recommended_macro_window is None or not selected_block:
+        return {
+            "recommended_macro_window": recommended_macro_window,
+            "macro_start_date": horizon_recommendation.get("recommended_start_date"),
+            "macro_end_date": horizon_recommendation.get("recommended_end_date"),
+            "recommended_window": None,
+            "rule_config": asdict(config),
+            "selected_metrics": None,
+            "candidate_audit": [],
+            "diagnostics": {
+                "status": "no_recommended_concrete_macro_block",
+                "message": "A micro-window cannot be recommended without one concrete H* block.",
+            },
+        }
+
+    audit: list[dict[str, Any]] = []
+    accepted_metrics: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    daily_count = int(selected_block.get("complete_day_count") or 0)
+    slots_per_day = int(selected_block.get("active_slots_per_day") or 0)
+    for raw_candidate in selected_block.get("candidate_windows", []):
+        candidate = dict(raw_candidate)
+        width = int(candidate["window_size"])
+        candidate["absolute_fano_deviation"] = abs(float(candidate["fano_factor"]) - 1.0)
+        candidate["pooled_observation_count"] = int(candidate["number_of_windows"])
+        candidate["daily_batch_count"] = daily_count
+        candidate["complete_windows_per_day"] = slots_per_day // width
+        candidate["remainder_base_intervals_per_day"] = slots_per_day % width
+        failures = []
+        if not bool(candidate.get("accepted")):
+            failures.append(
+                {
+                    "gate": "pooled_fano_acceptance",
+                    "observed": candidate["fano_factor"],
+                    "required": [candidate["fano_lower"], candidate["fano_upper"]],
+                }
+            )
+        audit_entry = {
+            "window_size": width,
+            "outcome": "qualified" if not failures else "rejected",
+            "stage": None if not failures else "pooled_fano_gate",
+            "failures": failures,
+            "metrics": candidate,
+        }
+        audit.append(audit_entry)
+        if not failures:
+            accepted_metrics.append((candidate, audit_entry))
+
+    if not accepted_metrics:
+        return {
+            "recommended_macro_window": recommended_macro_window,
+            "macro_start_date": selected_block.get("start_date"),
+            "macro_end_date": selected_block.get("end_date"),
+            "recommended_window": None,
+            "rule_config": asdict(config),
+            "selected_metrics": None,
+            "candidate_audit": audit,
+            "diagnostics": {
+                "status": "no_pooled_fano_candidate",
+                "daily_batch_count": daily_count,
+            },
+        }
+
+    minimum_deviation = min(item[0]["absolute_fano_deviation"] for item in accepted_metrics)
+    direction = 1 if config.prefer_shorter_window else -1
+    ranked = sorted(
+        accepted_metrics,
+        key=lambda item: (
+            direction * int(item[0]["window_size"]),
+            float(item[0]["absolute_fano_deviation"]),
+            float(item[0]["confidence_band_width"]),
+        ),
+    )
+    selected_metrics, selected_audit = ranked[0]
+    selected_audit.update({"outcome": "selected", "stage": "pooled_fano_tie_break", "failures": []})
+    for _, audit_entry in ranked[1:]:
+        audit_entry.update({"outcome": "runner_up", "stage": "pooled_fano_tie_break", "failures": []})
+
+    return {
+        "recommended_macro_window": recommended_macro_window,
+        "macro_start_date": selected_block.get("start_date"),
+        "macro_end_date": selected_block.get("end_date"),
+        "recommended_window": int(selected_metrics["window_size"]),
+        "rule_config": asdict(config),
+        "selected_metrics": selected_metrics,
+        "candidate_audit": audit,
+        "diagnostics": {
+            "status": "recommended",
+            "daily_batch_count": daily_count,
+            "pooled_observation_count": int(selected_metrics["number_of_windows"]),
+            "minimum_absolute_fano_deviation": minimum_deviation,
+        },
+    }
+
+
+def roll_macro_window(
+    data: str | Path | Sequence[datetime | Mapping[str, Any]] | Iterable[datetime | Mapping[str, Any]],
+    candidate_windows: Sequence[int] | Iterable[int],
+    *,
+    active_window: Sequence[time | str] | Mapping[str, time | str],
+    start_date: datetime | date | str,
+    candidate_horizons: Sequence[timedelta | int | float | str] | None = None,
+    macro_window: timedelta | int | float | str | None = None,
+    datetime_column: str = "timestamp",
+    count_column: str | None = None,
+    base_resolution: timedelta | int | float | str = "1h",
+    boundary_policy: str = "error",
+    partial_window_policy: str = "error",
+    config: WindowSelectionConfig | None = None,
+    micro_config: MicroWindowRecommendationConfig | None = None,
+    rolling_config: RollingWindowConfig | None = None,
+) -> list[dict[str, Any]]:
+    """Re-estimate the compatible (H, W) pair after each calendar-day advance."""
+
+    if rolling_config is None:
+        rolling_config = RollingWindowConfig()
+    if config is None:
+        config = WindowSelectionConfig()
+    if micro_config is None:
+        micro_config = MicroWindowRecommendationConfig(prefer_shorter_window=True)
+    elif not micro_config.prefer_shorter_window:
+        raise ValueError("Rolling pair selection requires prefer_shorter_window=True.")
+    raw_horizons = list(candidate_horizons or ([] if macro_window is None else [macro_window]))
+    if not raw_horizons:
+        raise ValueError("candidate_horizons or legacy macro_window must be supplied.")
+    horizons = [
+        _coerce_duration(value, parameter="candidate_horizon", numeric_unit="days")
+        for value in raw_horizons
+    ]
+    if any((value.total_seconds() / 86400.0) % 1 for value in horizons):
+        raise ValueError("candidate_horizons must contain whole calendar days.")
+    horizons = sorted(set(horizons), key=lambda value: value.total_seconds())
+    shortest_horizon = horizons[0]
+    step = _coerce_duration(
+        rolling_config.roll_step,
+        parameter="roll_step",
+        numeric_unit="days",
+    )
+    step_days = step.total_seconds() / 86400.0
+    current_start = _coerce_datetime(start_date, parameter="start_date").date()
+    timestamps, values = _load_temporal_records(
+        data,
+        datetime_column=datetime_column,
+        count_column=count_column,
+    )
+    records = [
+        timestamp
+        if count_column is None
+        else {datetime_column: timestamp, count_column: value}
+        for timestamp, value in zip(timestamps, values)
+    ]
+    available_start, available_last, _ = _find_full_day_bounds(timestamps)
+    available_end = available_last + timedelta(days=1)
+    increments: list[dict[str, Any]] = []
+    increment_index = 0
+
+    while (
+        current_start >= available_start
+        and current_start + timedelta(days=int(shortest_horizon.total_seconds() / 86400.0)) <= available_end
+    ):
+        if rolling_config.max_increments is not None and increment_index >= rolling_config.max_increments:
+            break
+        candidate_pairs: list[dict[str, Any]] = []
+        candidate_audit: list[dict[str, Any]] = []
+        for horizon in horizons:
+            if current_start + timedelta(days=int(horizon.total_seconds() / 86400.0)) > available_end:
+                candidate_audit.append(
+                    {
+                        "macro_window": str(horizon),
+                        "outcome": "rejected",
+                        "reason": "incomplete_boundary",
+                    }
+                )
+                continue
+            try:
+                block = evaluate_horizon(
+                    records,
+                    candidate_windows,
+                    active_window=active_window,
+                    start_date=datetime.combine(current_start, time.min),
+                    horizon_window=horizon,
+                    datetime_column=datetime_column,
+                    count_column=count_column,
+                    base_resolution=base_resolution,
+                    boundary_policy=boundary_policy,
+                    partial_window_policy=partial_window_policy,
+                    config=config,
+                )
+            except (DataSuitabilityError, CandidateWindowError) as exc:
+                candidate_audit.append(
+                    {
+                        "macro_window": str(horizon),
+                        "outcome": "rejected",
+                        "reason": "evaluation_failed",
+                        "error": str(exc),
+                    }
+                )
+                continue
+            micro = recommend_optimal_micro_window(
+                {
+                    "recommended_horizon": str(horizon),
+                    "recommended_start_date": block["start_date"],
+                    "recommended_end_date": block["end_date"],
+                    "selected_block": block,
+                },
+                config=micro_config,
+            )
+            if micro["recommended_window"] is None:
+                candidate_audit.append(
+                    {
+                        "macro_window": str(horizon),
+                        "outcome": "rejected",
+                        "reason": "no_accepted_micro_window",
+                        "micro_recommendation": micro,
+                    }
+                )
+                continue
+            pair = {
+                "macro_window": str(horizon),
+                "macro_window_days": horizon.total_seconds() / 86400.0,
+                "recommended_window": int(micro["recommended_window"]),
+                "selected_block": block,
+                "micro_recommendation": micro,
+            }
+            candidate_pairs.append(pair)
+            candidate_audit.append(
+                {
+                    "macro_window": str(horizon),
+                    "outcome": "qualified",
+                    "recommended_window": pair["recommended_window"],
+                }
+            )
+
+        if candidate_pairs:
+            horizon_direction = 1.0 if rolling_config.prefer_shorter_horizon else -1.0
+            selected_pair = min(
+                candidate_pairs,
+                key=lambda pair: (
+                    int(pair["recommended_window"]),
+                    horizon_direction * float(pair["macro_window_days"]),
+                ),
+            )
+            block = selected_pair["selected_block"]
+            width = int(selected_pair["recommended_window"])
+            active_start, _, _, _ = _coerce_active_window(active_window)
+            slots_per_day = int(block["active_slots_per_day"])
+            windows_per_day = slots_per_day // width
+            labels = [
+                _period_label(
+                    datetime.combine(date.min, active_start) + timedelta(
+                        seconds=index * width * float(block["base_resolution_seconds"])
+                    ),
+                    datetime.combine(date.min, active_start) + timedelta(
+                        seconds=(index + 1) * width * float(block["base_resolution_seconds"])
+                    ),
+                )
+                for index in range(windows_per_day)
+            ]
+            rows = []
+            for day_value, day_counts in zip(block["included_dates"], block["daily_counts"]):
+                values = np.asarray(day_counts, dtype=float)[: windows_per_day * width]
+                aggregated = values.reshape(windows_per_day, width).sum(axis=1)
+                rows.append({"date": day_value, **{label: float(value) for label, value in zip(labels, aggregated)}})
+            daily_table = {
+                "macro_start_date": block["start_date"],
+                "macro_end_date": block["end_date"],
+                "active_window": block["active_window"],
+                "window_size": width,
+                "columns": labels,
+                "rows": rows,
+                "number_of_rows": len(rows),
+                "day_reset_policy": block["day_reset_policy"],
+            }
+            selected_pair["candidate_audit"] = candidate_audit
+            increments.append(
+                {
+                    "increment_index": increment_index,
+                    "requested_start_date": current_start.isoformat(),
+                    "macro_window": selected_pair["macro_window"],
+                    "macro_window_days": selected_pair["macro_window_days"],
+                    "macro_start_date": block["start_date"],
+                    "macro_end_date": block["end_date"],
+                    "roll_step": str(step),
+                    "roll_step_days": step_days,
+                    "recommended_window": width,
+                    "micro_recommendation": selected_pair["micro_recommendation"],
+                    "daily_table": daily_table,
+                    "selected_block": block,
+                    "candidate_audit": candidate_audit,
+                    "candidate_pairs": candidate_pairs,
+                    "status": "recommended",
+                }
+            )
+        else:
+            increments.append(
+                {
+                    "increment_index": increment_index,
+                    "requested_start_date": current_start.isoformat(),
+                    "macro_window": None,
+                    "macro_start_date": None,
+                    "macro_end_date": None,
+                    "roll_step": str(step),
+                    "roll_step_days": step_days,
+                    "recommended_window": None,
+                    "micro_recommendation": None,
+                    "daily_table": None,
+                    "selected_block": None,
+                    "candidate_audit": candidate_audit,
+                    "candidate_pairs": [],
+                    "status": "no_reliable_pair",
+                }
+            )
+        increment_index += 1
+        current_start += timedelta(days=int(step_days))
+
+    if not increments:
+        raise HorizonBoundaryError(
+            f"No complete candidate macro window can start at or after {start_date!s} "
+            f"with the configured roll_step={rolling_config.roll_step}."
+        )
+    return increments
 
 
 def _resolve_data_file(
@@ -1941,7 +2396,7 @@ def build_daily_window_table(
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", newline="") as handle:
-        writer = csv.writer(handle)
+        writer = csv.writer(handle, lineterminator="\n")
         writer.writerow(["date", *period_labels])
         for row in rows:
             writer.writerow([row["date"], *[row[column] for column in period_labels]])

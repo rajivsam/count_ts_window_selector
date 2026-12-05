@@ -355,18 +355,9 @@ candidates, the specific gate and observed-versus-required values.
 
 ## Selection and reporting of the nested pair
 
-The implemented horizon recommender returns \(H^*\). For a unique nested
-\((W^*,H^*)\), the choice of \(W^*\) among the accepted windows in the
-diagnostic records for \(H^*\) must also be prespecified. A conservative
-substantively aligned extension is to rank \(W\) first by the proportion of
-suitability-valid \(H^*\) blocks in which it is accepted, then by its median
-\(|\widehat F_W-1|\), and then by the intended operational preference. The
-selected rule should be fixed before inspecting the results, and the software
-output should report all accepted \(W\) values so that the final choice remains
-transparent. This same-\(W\) repeatability criterion is essential: the desired
-conclusion is not that a potentially different within-day scale passes in each
-block, but that the same selected \(W^*\) remains compatible with a
-homogeneous Poisson assumption over the selected horizon.
+The implemented horizon recommender returns a duration \(H^*\) and one concrete block of that duration. For a unique nested \((W^*,H^*)\), the concrete block is partitioned into daily active periods. Each candidate width is aggregated independently within every day, and the complete daily micro-window counts are pooled only across that selected block.
+
+The pooled Fano factor and confidence interval are then used to retain accepted widths. A deterministic second-stage rule ranks those accepted widths by absolute deviation from 1, confidence-band width, and the intended operational preference. The rule is fixed before inspecting the results, and the output reports all candidate pooled diagnostics. Observations from overlapping sliding blocks used to tune the macro duration do not enter the final pooled micro-window test.
 
 The minimum reporting set for a journal study is:
 

@@ -12,6 +12,8 @@ from count_ts_window_selector import (
     DataSuitabilityError,
     HorizonBoundaryError,
     HorizonRecommendationConfig,
+    MicroWindowRecommendationConfig,
+    RollingWindowConfig,
     WindowSelectionConfig,
     build_daily_window_table,
     build_arrival_intensity_series,
@@ -20,7 +22,9 @@ from count_ts_window_selector import (
     extract_horizon,
     filter_candidate_windows,
     recommend_optimal_horizon,
+    recommend_optimal_micro_window,
     rank_accepted_windows,
+    roll_macro_window,
     save_tseda_arrival_intensity_series,
     select_active_window,
     select_time_window,
@@ -400,6 +404,27 @@ def test_tuning_uses_null_acceptance_when_no_horizons_are_suitable() -> None:
     assert summary["diagnostics"]["zero_suitability_valid_horizons"] is True
 
 
+def _accepted_concrete_block(start_date: str, end_date: str) -> dict[str, object]:
+    selected = {
+        "window_size": 1,
+        "fano_factor": 1.02,
+        "fano_lower": 0.8,
+        "fano_upper": 1.2,
+        "confidence_band_width": 0.4,
+        "accepted": True,
+        "number_of_windows": 168,
+    }
+    return {
+        "start_date": start_date,
+        "end_date": end_date,
+        "complete_day_count": 7,
+        "active_slots_per_day": 24,
+        "selected_window": selected,
+        "accepted_windows": [selected],
+        "candidate_windows": [selected],
+    }
+
+
 def test_horizon_recommendation_uses_tolerance_then_deterministic_ties() -> None:
     comparison_table = [
         {
@@ -410,6 +435,7 @@ def test_horizon_recommendation_uses_tolerance_then_deterministic_ties() -> None
             "suitability_valid_horizons": 19,
             "median_dispersion_deviation": 0.10,
             "mean_confidence_band_width": 1.20,
+            "accepted_results": [_accepted_concrete_block("2024-01-02T08:00:00", "2024-01-15T20:00:00")],
         },
         {
             "horizon_window": "7 days, 0:00:00",
@@ -419,6 +445,7 @@ def test_horizon_recommendation_uses_tolerance_then_deterministic_ties() -> None
             "suitability_valid_horizons": 24,
             "median_dispersion_deviation": 0.10,
             "mean_confidence_band_width": 1.20,
+            "accepted_results": [_accepted_concrete_block("2024-01-02T08:00:00", "2024-01-08T20:00:00")],
         },
         {
             "horizon_window": "21 days, 0:00:00",
@@ -428,6 +455,7 @@ def test_horizon_recommendation_uses_tolerance_then_deterministic_ties() -> None
             "suitability_valid_horizons": 10,
             "median_dispersion_deviation": 0.05,
             "mean_confidence_band_width": 0.80,
+            "accepted_results": [_accepted_concrete_block("2024-01-02T08:00:00", "2024-01-22T20:00:00")],
         },
     ]
 
@@ -436,6 +464,9 @@ def test_horizon_recommendation_uses_tolerance_then_deterministic_ties() -> None
     assert recommendation["recommended_horizon"] == "7 days, 0:00:00"
     assert recommendation["rule_config"]["prefer_shorter_horizon"] is True
     assert recommendation["selected_metrics"] == comparison_table[1]
+    assert recommendation["recommended_start_date"] == "2024-01-02T08:00:00"
+    assert recommendation["recommended_end_date"] == "2024-01-08T20:00:00"
+    assert recommendation["selected_block"] == comparison_table[1]["accepted_results"][0]
     assert [item["outcome"] for item in recommendation["candidate_audit"]] == [
         "runner_up",
         "selected",
@@ -447,6 +478,28 @@ def test_horizon_recommendation_uses_tolerance_then_deterministic_ties() -> None
         == 0.92
     )
     assert recommendation["diagnostics"]["acceptance_rate_floor"] == pytest.approx(0.94)
+
+
+def test_horizon_recommendation_selects_best_concrete_block() -> None:
+    best = _accepted_concrete_block("2024-01-04T08:00:00", "2024-01-10T20:00:00")
+    weaker = _accepted_concrete_block("2024-01-02T08:00:00", "2024-01-08T20:00:00")
+    weaker["selected_window"]["fano_factor"] = 1.08  # type: ignore[index]
+    weaker["selected_window"]["confidence_band_width"] = 0.6  # type: ignore[index]
+    row = {
+        "horizon_window": "7 days",
+        "horizon_window_days": 7.0,
+        "poisson_acceptance_rate": 0.9,
+        "suitability_valid_horizon_proportion": 1.0,
+        "suitability_valid_horizons": 10,
+        "median_dispersion_deviation": 0.1,
+        "mean_confidence_band_width": 0.5,
+        "accepted_results": [weaker, best],
+    }
+
+    recommendation = recommend_optimal_horizon([row])
+
+    assert recommendation["selected_block"] == best
+    assert recommendation["recommended_start_date"] == "2024-01-04T08:00:00"
 
 
 def test_horizon_recommendation_returns_null_without_reliable_candidates() -> None:
@@ -472,6 +525,25 @@ def test_horizon_recommendation_returns_null_without_reliable_candidates() -> No
     } == {"min_valid_horizon_proportion", "min_valid_horizons"}
 
 
+def test_horizon_recommendation_rejects_weak_absolute_acceptance() -> None:
+    recommendation = recommend_optimal_horizon(
+        [
+            {
+                "horizon_window": "30 days",
+                "horizon_window_days": 30.0,
+                "poisson_acceptance_rate": 0.318,
+                "suitability_valid_horizon_proportion": 1.0,
+                "suitability_valid_horizons": 151,
+                "median_dispersion_deviation": 0.08,
+                "mean_confidence_band_width": 0.50,
+            }
+        ]
+    )
+
+    assert recommendation["recommended_horizon"] is None
+    assert recommendation["candidate_audit"][0]["failures"][0]["gate"] == "min_poisson_acceptance_rate"
+
+
 def test_horizon_recommendation_prefers_longer_when_configured() -> None:
     rows = [
         {
@@ -482,6 +554,7 @@ def test_horizon_recommendation_prefers_longer_when_configured() -> None:
             "suitability_valid_horizons": 20,
             "median_dispersion_deviation": 0.1,
             "mean_confidence_band_width": 1.0,
+            "accepted_results": [_accepted_concrete_block("2024-01-02T08:00:00", "2024-01-08T20:00:00")],
         },
         {
             "horizon_window": "14 days",
@@ -491,6 +564,7 @@ def test_horizon_recommendation_prefers_longer_when_configured() -> None:
             "suitability_valid_horizons": 20,
             "median_dispersion_deviation": 0.1,
             "mean_confidence_band_width": 1.0,
+            "accepted_results": [_accepted_concrete_block("2024-01-02T08:00:00", "2024-01-15T20:00:00")],
         },
     ]
 
@@ -508,6 +582,7 @@ def test_horizon_recommendation_prefers_longer_when_configured() -> None:
         ({"min_valid_horizon_proportion": 0.0}, "min_valid_horizon_proportion"),
         ({"min_valid_horizon_proportion": 1.1}, "min_valid_horizon_proportion"),
         ({"min_valid_horizons": 0}, "min_valid_horizons"),
+        ({"min_poisson_acceptance_rate": 0.0}, "min_poisson_acceptance_rate"),
         ({"acceptance_rate_tolerance": -0.01}, "acceptance_rate_tolerance"),
     ],
 )
@@ -517,6 +592,243 @@ def test_horizon_recommendation_config_validation(
 ) -> None:
     with pytest.raises(ValueError, match=message):
         HorizonRecommendationConfig(**kwargs)  # type: ignore[arg-type]
+
+
+def test_micro_window_recommendation_pools_daily_batches_inside_concrete_macro() -> None:
+    candidates = [
+        {
+            "window_size": 1,
+            "number_of_windows": 84,
+            "fano_factor": 1.04,
+            "fano_lower": 0.8,
+            "fano_upper": 1.2,
+            "confidence_band_width": 0.4,
+            "accepted": True,
+        },
+        {
+            "window_size": 2,
+            "number_of_windows": 42,
+            "fano_factor": 1.01,
+            "fano_lower": 0.75,
+            "fano_upper": 1.25,
+            "confidence_band_width": 0.5,
+            "accepted": True,
+        },
+        {
+            "window_size": 4,
+            "number_of_windows": 21,
+            "fano_factor": 1.40,
+            "fano_lower": 0.6,
+            "fano_upper": 1.4,
+            "confidence_band_width": 0.8,
+            "accepted": False,
+        },
+    ]
+    selected_block = {
+        "start_date": "2024-01-02T08:00:00",
+        "end_date": "2024-01-08T20:00:00",
+        "complete_day_count": 7,
+        "active_slots_per_day": 12,
+        "candidate_windows": candidates,
+    }
+    micro = recommend_optimal_micro_window(
+        {
+            "recommended_horizon": "7 days",
+            "recommended_start_date": selected_block["start_date"],
+            "recommended_end_date": selected_block["end_date"],
+            "selected_block": selected_block,
+        }
+    )
+
+    assert micro["recommended_macro_window"] == "7 days"
+    assert micro["macro_start_date"] == "2024-01-02T08:00:00"
+    assert micro["macro_end_date"] == "2024-01-08T20:00:00"
+    assert micro["recommended_window"] == 1
+    assert micro["selected_metrics"]["daily_batch_count"] == 7
+    assert micro["selected_metrics"]["complete_windows_per_day"] == 12
+    assert micro["selected_metrics"]["pooled_observation_count"] == 84
+    assert micro["diagnostics"]["pooled_observation_count"] == 84
+    assert micro["candidate_audit"][2]["stage"] == "pooled_fano_gate"
+
+
+def test_micro_window_recommendation_rejects_all_pooled_candidates() -> None:
+    selected_block = {
+        "start_date": "2024-01-02T08:00:00",
+        "end_date": "2024-01-08T20:00:00",
+        "complete_day_count": 7,
+        "active_slots_per_day": 12,
+        "candidate_windows": [
+            {
+                "window_size": 2,
+                "number_of_windows": 42,
+                "fano_factor": 1.4,
+                "fano_lower": 0.8,
+                "fano_upper": 1.2,
+                "confidence_band_width": 0.4,
+                "accepted": False,
+            }
+        ],
+    }
+
+    result = recommend_optimal_micro_window(
+        {
+            "recommended_horizon": "7 days",
+            "selected_block": selected_block,
+            "recommended_start_date": selected_block["start_date"],
+            "recommended_end_date": selected_block["end_date"],
+        }
+    )
+
+    assert result["recommended_window"] is None
+    assert result["diagnostics"]["status"] == "no_pooled_fano_candidate"
+    assert result["candidate_audit"][0]["stage"] == "pooled_fano_gate"
+
+
+def test_rolling_macro_window_defaults_to_one_day_and_rebuilds_tables() -> None:
+    increments = roll_macro_window(
+        DATA_FILE,
+        [1, 2, 3],
+        active_window=("08:00", "20:00"),
+        start_date="2024-01-07",
+        macro_window="7 days",
+        config=WindowSelectionConfig(min_event_rate=5.0, min_windows=2),
+        rolling_config=RollingWindowConfig(max_increments=2),
+    )
+
+    assert len(increments) == 2
+    assert [item["requested_start_date"] for item in increments] == [
+        "2024-01-07",
+        "2024-01-08",
+    ]
+    assert [item["roll_step_days"] for item in increments] == [1.0, 1.0]
+    assert all(item["recommended_window"] == 1 for item in increments)
+    assert all(item["macro_window"] == "7 days, 0:00:00" for item in increments)
+    assert all(item["daily_table"]["number_of_rows"] == 7 for item in increments)
+    assert all(len(item["daily_table"]["columns"]) == 12 for item in increments)
+    assert all(len(item["candidate_pairs"]) == 1 for item in increments)
+    assert increments[0]["daily_table"]["rows"][0]["date"] == "2024-01-07"
+    assert increments[1]["daily_table"]["rows"][0]["date"] == "2024-01-08"
+
+
+def test_rolling_reestimates_candidate_macro_horizons_each_increment() -> None:
+    increments = roll_macro_window(
+        DATA_FILE,
+        [1, 2, 3],
+        active_window=("08:00", "20:00"),
+        start_date="2024-01-07",
+        candidate_horizons=["7 days", "14 days"],
+        config=WindowSelectionConfig(min_event_rate=5.0, min_windows=2),
+        rolling_config=RollingWindowConfig(max_increments=2),
+    )
+
+    assert all(item["macro_window"] == "7 days, 0:00:00" for item in increments)
+    assert all(item["recommended_window"] == 1 for item in increments)
+    assert all(
+        {pair["macro_window"] for pair in item["candidate_pairs"]}
+        == {"7 days, 0:00:00", "14 days, 0:00:00"}
+        for item in increments
+    )
+    assert increments[0]["requested_start_date"] == "2024-01-07"
+    assert increments[1]["requested_start_date"] == "2024-01-08"
+
+
+def test_rolling_macro_window_accepts_configurable_step() -> None:
+    increments = roll_macro_window(
+        DATA_FILE,
+        [1, 2, 3],
+        active_window=("08:00", "20:00"),
+        start_date="2024-01-07",
+        macro_window="7 days",
+        config=WindowSelectionConfig(min_event_rate=5.0, min_windows=2),
+        rolling_config=RollingWindowConfig(roll_step="2 days", max_increments=2),
+    )
+
+    assert [item["requested_start_date"] for item in increments] == [
+        "2024-01-07",
+        "2024-01-09",
+    ]
+    assert all(item["roll_step_days"] == 2.0 for item in increments)
+
+
+def test_rolling_macro_window_reports_no_micro_recommendation() -> None:
+    records = []
+    counts = [1, 1, 1, 20, 1, 20, 1, 1, 1, 20, 20, 1, 1, 1, 20, 1]
+    for day in range(1, 5):
+        for hour in range(4):
+            records.append(
+                {
+                    "timestamp": datetime(2024, 1, day, hour),
+                    "count": counts[(day - 1) * 4 + hour],
+                }
+            )
+
+    increments = roll_macro_window(
+        records,
+        [1],
+        active_window=("00:00", "04:00"),
+        start_date="2024-01-01",
+        macro_window="2 days",
+        count_column="count",
+        config=WindowSelectionConfig(min_event_rate=0.1, max_zero_window_proportion=1.0, min_windows=2),
+        rolling_config=RollingWindowConfig(max_increments=1),
+    )
+
+    assert increments[0]["status"] == "no_reliable_pair"
+    assert increments[0]["recommended_window"] is None
+    assert increments[0]["daily_table"] is None
+
+
+def test_rolling_window_rejects_wider_micro_preference() -> None:
+    with pytest.raises(ValueError, match="prefer_shorter_window=True"):
+        roll_macro_window(
+            DATA_FILE,
+            [1, 2, 3],
+            active_window=("08:00", "20:00"),
+            start_date="2024-01-07",
+            candidate_horizons=["7 days"],
+            config=WindowSelectionConfig(min_event_rate=5.0, min_windows=2),
+            micro_config=MicroWindowRecommendationConfig(prefer_shorter_window=False),
+            rolling_config=RollingWindowConfig(max_increments=1),
+        )
+
+
+def test_rolling_window_config_rejects_fractional_day_step() -> None:
+    with pytest.raises(ValueError, match="whole number"):
+        RollingWindowConfig(roll_step="12 hours")
+
+
+def test_micro_window_recommendation_requires_a_macro_recommendation() -> None:
+    result = recommend_optimal_micro_window(
+        {"recommended_horizon": None, "selected_metrics": None}
+    )
+    assert result["recommended_window"] is None
+    assert result["diagnostics"]["status"] == "no_recommended_concrete_macro_block"
+
+
+def test_london_pipeline_selects_concrete_macro_then_pooled_micro() -> None:
+    active = select_active_window(DATA_FILE)
+    active_window = (active["active_window"]["start"], active["active_window"]["end"])
+    tuning = tune_horizon_windows(
+        DATA_FILE,
+        ["3 days", "7 days", "14 days", "21 days"],
+        [1, 2, 3],
+        active_window=active_window,
+        config=WindowSelectionConfig(min_windows=2, min_event_rate=5.0),
+    )
+    macro = recommend_optimal_horizon(
+        tuning,
+        config=HorizonRecommendationConfig(min_valid_horizons=5),
+    )
+    micro = recommend_optimal_micro_window(macro)
+
+    assert macro["recommended_horizon"] == "21 days, 0:00:00"
+    assert macro["selected_block"] is not None
+    assert macro["recommended_start_date"] == "2024-01-09T08:00:00"
+    assert macro["recommended_end_date"] == "2024-01-29T20:00:00"
+    assert micro["recommended_window"] == 1
+    assert micro["selected_metrics"]["daily_batch_count"] == 21
+    assert micro["selected_metrics"]["complete_windows_per_day"] == 12
+    assert micro["selected_metrics"]["pooled_observation_count"] == 252
 
 
 def test_active_window_screening_detects_london_operating_block() -> None:
@@ -593,3 +905,23 @@ def test_default_day_reset_rejects_width_that_overflows_active_window() -> None:
             active_window=("08:00", "11:00"),
             config=WindowSelectionConfig(min_event_rate=1, min_windows=1),
         )
+
+
+def test_full_day_active_window_uses_explicit_24_hour_end() -> None:
+    timestamps = [
+        datetime(2024, 1, day, hour)
+        for day in range(1, 4)
+        for hour in range(24)
+    ]
+    timestamps.append(datetime(2024, 1, 3, 23, 59, 59, 999999))
+
+    active = select_active_window(timestamps)
+    assert active["active_window"]["end"] == "24:00"
+
+    evaluation = evaluate_horizon(
+        timestamps,
+        [24],
+        active_window=("00:00", "24:00"),
+        config=WindowSelectionConfig(min_event_rate=1, min_windows=2),
+    )
+    assert evaluation["candidate_windows"][0]["time_period_labels"] == ["00:00-24:00"]

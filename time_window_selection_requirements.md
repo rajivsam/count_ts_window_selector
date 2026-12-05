@@ -6,10 +6,12 @@ requirements specification.
 
 ## Scope of the Current Iteration
 
-The current iteration is limited to higher-event-rate time series for which a Poisson-like approximation can be useful. The workflow has two separate public APIs:
+The current iteration is limited to higher-event-rate time series for which a Poisson-like approximation can be useful. The primary workflow has two ordered APIs:
 
-1. **Active-window screening API.** It analyzes the repeating pattern within a calendar day. It either returns a proposed active window or raises an error that recommends investigating a hurdle or zero-inflated model. It also reports the activity excluded from the proposed window so the user can judge the trade-off.
-2. **Micro-window selection API.** It accepts a daily active window supplied by the user after review. It evaluates candidate micro-window widths only within that active window on each complete day. It never selects or changes the active window automatically.
+1. **Active-window screening API.** It proposes a recurring daily active interval or raises an error recommending hurdle or zero-inflated modeling. The user reviews and explicitly supplies the approved interval.
+2. **Rolling pair-selection API.** At each requested start date, it evaluates a grid of candidate macro horizons and micro widths, selects the narrowest Fano-compatible width and a supporting macro horizon, returns that increment's daily representation, advances by `roll_step`, and re-estimates both H and W.
+
+Global macro tuning and concrete-block recommendation remain available as exploratory utilities. They are not carried into the rolling API as fixed answers.
 
 The active window is a half-open time-of-day interval, such as `[08:00, 23:00)`. It may repeat on each calendar date, but one day's analysis must not join an inactive period from the previous or next day. A user-approved active interval constitutes an operational day for this workflow.
 
@@ -19,12 +21,12 @@ Low-event-rate and zero-heavy series need a different model. If a stable, suffic
 
 Count data arise in many operational settings, including hospital admissions, emergency response demand, and retail transactions. Some settings are active for only part of each day. Including predictable inactive hours can make an otherwise suitable process appear sparse or zero-inflated.
 
-The package therefore separates two decisions:
+The package therefore separates two operational stages:
 
-1. determine whether a recurring daily active window exists; and
-2. select a Poisson-compatible sampling window inside that user-approved active window.
+1. determine and approve a recurring daily active window; and
+2. at every rolling start, jointly evaluate candidate `(H, W)` pairs, select the narrowest accepted W and a supporting H, and export that increment.
 
-The first API reports a proposed daily operational period and the events outside it. The user reviews that result and explicitly passes an active window to the second API. The second API may still evaluate a bounded macro-horizon of several days. A macro-horizon of seven days means seven calendar dates, each represented by its approved active interval.
+The active-window API reports a proposed daily operational period and the events outside it. A seven-day macro candidate means seven calendar dates, each represented by its approved active interval. After the roll advances, neither the previous H nor W is assumed valid; the complete candidate grid is evaluated again.
 
 The sample Fano factor is the primary micro-window diagnostic:
 
@@ -52,12 +54,12 @@ This project will provide a modular and reproducible method for:
 1. Building a complete base-resolution count profile across the day, including zero intervals.
 2. Finding a stable contiguous active period or rejecting the series for this non-hurdle workflow.
 3. Reporting event counts and event proportions outside the proposed active period.
-4. Accepting a user-approved active window as an explicit input to micro-window analysis.
-5. Screening the active intervals for sparsity and zero inflation.
-6. Filtering candidate micro-window widths by coverage and daily boundary rules.
-7. Computing sample Fano factors and confidence bands.
-8. Tuning macro-horizons without joining adjacent days across inactive periods.
-9. Exporting active-window-based daily tables and TSEDA-style intensity series.
+4. Accepting a user-approved active window as an explicit input to selection.
+5. Screening active intervals for sparsity and zero inflation.
+6. Evaluating candidate `(H, W)` pairs at each rolling start date.
+7. Selecting the narrowest W whose Fano estimate is inside its configured confidence interval, then applying an explicit H tie-break.
+8. Repeating the full pair search after each configurable roll step.
+9. Exporting active-window-based daily tables and TSEDA-style intensity series for each selected increment pair.
 
 ## Architectural Principles
 
@@ -78,7 +80,7 @@ The design should distinguish the following terms:
 - **Day reset policy:** Every daily active interval starts a new micro-window partition at its own active-window start. No micro-window may carry into another day or span inactive time.
 - **Complete day:** A calendar date for which the full approved active window is covered by the source data and can be evaluated.
 
-If an active window crosses midnight, its day assignment and circular behavior must be defined explicitly. The preferred initial implementation may reject circular active windows rather than interpret them ambiguously.
+If an active window crosses midnight, its day assignment and circular behavior must be defined explicitly. The preferred initial implementation rejects ambiguous circular windows. A complete 24-hour operational day is not circular: it must be represented explicitly as `[00:00, 24:00)`.
 
 ## Temporal Subset Extraction
 
@@ -94,7 +96,7 @@ The micro-window selection and export APIs must accept the same data inputs plus
 - the base resolution; and
 - an explicit boundary policy for incomplete first and last days.
 
-The active window must be validated before extraction. It must align with the configured base-resolution grid and have a positive duration. Ambiguous circular windows are invalid unless circular-window support is explicitly configured.
+The active window must be validated before extraction. It must align with the configured base-resolution grid and have a positive duration. Ambiguous circular windows are invalid unless circular-window support is explicitly configured. The end time `24:00` is valid when the active window begins at `00:00` and represents the full calendar day.
 
 ### Validation and Ordering
 
@@ -370,14 +372,18 @@ To preserve methodological transparency, the package must expose a separate `rec
 class HorizonRecommendationConfig:
     min_valid_horizon_proportion: float = 0.80
     min_valid_horizons: int = 10
+    min_poisson_acceptance_rate: float = 0.80
     acceptance_rate_tolerance: float = 0.02
     prefer_shorter_horizon: bool = True
 ```
 
+`min_poisson_acceptance_rate` is an absolute reliability gate. A horizon that is merely better than other candidates but has weak repeatability must not be recommended.
+
 Configuration validation must reject:
 
-- a `min_valid_horizon_proportion` outside \((0, 1]\);
-- a non-positive `min_valid_horizons`; and
+- `min_valid_horizon_proportion` outside \((0, 1]\);
+- a non-positive `min_valid_horizons`;
+- `min_poisson_acceptance_rate` outside \((0, 1]\); and
 - a negative `acceptance_rate_tolerance`.
 
 ### Multi-Stage Selection Procedure
@@ -389,8 +395,9 @@ The recommendation function applies the following deterministic stages:
    Retain candidates only when:
 
    - `poisson_acceptance_rate` is not `null`;
-   - `suitability_valid_horizon_proportion >= min_valid_horizon_proportion`; and
-   - `suitability_valid_horizons >= min_valid_horizons`.
+   - `suitability_valid_horizon_proportion >= min_valid_horizon_proportion`;
+   - `suitability_valid_horizons >= min_valid_horizons`; and
+   - `poisson_acceptance_rate >= min_poisson_acceptance_rate`.
 
    If no candidate passes, return `recommended_horizon = null` and diagnostics identifying every failed threshold. This prevents a high acceptance rate based on very few valid horizons from being recommended.
 
@@ -419,9 +426,13 @@ The final horizon preference is a responsiveness policy: shorter horizons are fa
 The function must return:
 
 - `recommended_horizon`: selected \(H^*\), or `null` if no candidate qualifies;
+- `recommended_start_date` and `recommended_end_date` for one concrete block of length \(H^*\);
+- `selected_block`: the complete evaluation result for that concrete block;
 - `rule_config`: the exact parameters applied;
-- `selected_metrics`: the complete selected summary row, or `null`; and
-- `candidate_audit`: one audit record per candidate.
+- `selected_metrics`: the complete selected duration-level summary row, or `null`; and
+- `candidate_audit`: one audit record per candidate duration.
+
+Among accepted blocks for the recommended duration, the concrete block must be selected deterministically by lowest absolute deviation of its ranked micro candidate from 1, narrowest confidence-band width, then earliest start date. This concrete block is the only block passed to second-stage micro recommendation.
 
 Each audit record must identify the horizon, relevant observed metrics, and one of:
 
@@ -430,6 +441,87 @@ Each audit record must identify the horizon, relevant observed metrics, and one 
 - `rejected`.
 
 Rejection records must identify the stage and gate, including observed and required values for reliability or acceptance-rate failures.
+
+## Concrete Macro Block and Micro-Window Recommendation
+
+The horizon-tuning stage first recommends a duration \(H^*\). Before micro-window selection, the recommendation output must also identify one concrete block of that duration. The block has explicit start and end dates and is selected from the evaluated stepped blocks using a deterministic rule. A recommended duration without a concrete block is insufficient because the second-stage pooled sample must be bounded.
+
+For the selected \(H^*\) block, the package must preserve daily batches:
+
+1. partition the block into its complete calendar dates;
+2. extract the approved active interval on each date;
+3. aggregate each candidate width independently inside every daily active interval;
+4. discard only incomplete trailing daily portions according to the documented policy;
+5. pool the complete micro-window counts from all dates in that one concrete \(H^*\) block; and
+6. compute one Fano factor and one confidence interval for each candidate width over that pooled sample.
+
+No observations outside the concrete selected block may enter the pooled test. Overlapping macro blocks used to recommend \(H^*\) are not additional samples in this second-stage test. A micro-window may not cross an inactive overnight gap, even though its daily counts are later pooled.
+
+For each candidate width \(w\), the second-stage result must report:
+
+- the concrete selected block start and end;
+- number of complete days;
+- complete pooled observations;
+- daily observations and per-day remainder metadata;
+- pooled mean, sample variance, Fano factor, and confidence bounds;
+- optional per-day Fano diagnostics when enough samples exist; and
+- accepted or rejected status.
+
+A configurable `MicroWindowRecommendationConfig` defines width preference after Fano acceptance:
+
+```python
+@dataclass(frozen=True)
+class MicroWindowRecommendationConfig:
+    prefer_shorter_window: bool = True
+```
+
+The recommendation sequence is:
+
+1. Require a concrete macro candidate block.
+2. Retain candidate widths whose Fano factor is inside the configured confidence interval.
+3. Select the narrowest accepted width when `prefer_shorter_window=True`; otherwise select the widest accepted width.
+4. Return `recommended_window = null` when no candidate is accepted.
+
+Closeness of the point estimate to 1 is diagnostic, not a substitute for interval acceptance or a reason to choose a wider operational window.
+
+The final \(W^*\) is the recommended sampling width for every daily batch inside the concrete \(H^*\). It must not be selected by how frequently the same width appeared in other overlapping macro blocks.
+
+## Rolling Pair Re-estimation Operation
+
+After the active window is approved, the planned usage operation must re-estimate the `(H, W)` pair at every increment. The macro horizon is not fixed between increments. The caller supplies candidate macro lengths and candidate micro widths.
+
+A configurable `roll_step` controls advancement and defaults to one calendar day. It must contain a positive whole number of calendar days. A separate `max_increments` may bound a run; if omitted, evaluation continues while at least the shortest candidate macro block fits.
+
+For every increment, the operation must:
+
+1. begin at the current calendar date;
+2. for every candidate macro length that fits, construct one concrete block from that date;
+3. for every candidate micro width, aggregate non-overlapping counts with a daily reset at the active-window start;
+4. calculate one Fano factor and configured confidence interval per `(H, W)` pair;
+5. retain a pair when the Fano point estimate is inside its confidence interval and suitability and coverage gates pass;
+6. for each acceptable macro candidate, identify its narrowest accepted micro width;
+7. choose the pair with the narrowest accepted `W`; use the configured shorter- or longer-horizon preference to break ties between equal `W` values;
+8. create an in-memory daily representation for the selected pair;
+9. return all candidate-pair audits, including a `no_reliable_pair` outcome when no pair qualifies;
+10. advance the start by `roll_step`; and
+11. repeat the entire `(H,W)` search for the new data.
+
+This is local re-estimation, not carry-over. A previous increment's `W` has no authority in the next increment and may change. Likewise, the selected macro length may change after the roll. The new data must independently satisfy the confidence interval before a pair is reported as recommended.
+
+The daily representation belongs to that increment and contains exactly the dates in its selected macro block. Overlapping increment outputs remain separate and must not be concatenated as independent statistical evidence.
+
+The rolling result must report each increment's index and start, candidate-horizon audit, selected macro bounds and length, selected micro width, roll step, Fano metrics, daily rows, and complete recommendation diagnostics.
+
+### Structured Micro-Window Output
+
+The micro recommendation must return:
+
+- `recommended_macro_window`, concrete `macro_start_date`, `macro_end_date`, and `recommended_window`;
+- the applied rule configuration;
+- the complete selected pooled micro metrics;
+- the daily-batch and pooled observation counts;
+- one audit record per candidate width with `selected`, `runner_up`, or `rejected`; and
+- explicit pooled Fano rejection or tie-break failures.
 
 ### Performance Curves
 
@@ -515,25 +607,23 @@ Active-window screening must execute first:
 5. Return one proposed active window with an audit, or raise the hurdle-model recommendation error.
 6. Report events inside and outside the proposed interval.
 
-After the user reviews and supplies an active window, micro-window selection must execute as follows:
+After the user reviews and supplies an active window, each rolling increment must execute as follows:
 
-1. Validate the active-window boundaries and the user's configuration.
-2. Extract complete daily active intervals.
-3. Aggregate counts inside each interval at the base resolution.
-4. Screen event rate and zero-slot proportion inside the approved active window.
-5. Partition each day independently under the day reset policy.
-6. Filter candidate micro-window widths by coverage and remainder policy.
-7. Compute Fano statistics and confidence bands.
-8. Return accepted and rejected windows and all diagnostic metadata.
-9. Export daily counts, TSEDA intensity samples, or plots only from the approved active window and selected micro-window.
+1. Validate the approved active window and configuration at the current start date.
+2. Evaluate every candidate macro horizon that fits the available data.
+3. Within each candidate macro block, evaluate every candidate micro width with daily reset and pooled Fano diagnostics.
+4. Reject `(H, W)` pairs that fail suitability, coverage, or the Fano confidence interval.
+5. Select the narrowest accepted `W` and then apply the configured macro tie-break among candidates supporting that width.
+6. Produce the increment's daily representation from that independently selected pair.
+7. Advance the start by `roll_step` and recompute the complete `(H, W)` search; neither `H` nor `W` is carried forward as authority.
 
-Horizon tuning coordinates repeated calls to the micro-window evaluator. It must not change the approved active window and must not bypass suitability checks.
+The global horizon-tuning APIs remain available for exploratory analysis across a dataset. They are not a prerequisite for rolling pair re-estimation. A rolling increment is statistically evaluated on its own current data and returns `no_reliable_pair` when no candidate pair passes.
 
 ## Configuration
 
 Active-window screening configuration must be separate from Fano-selection configuration. It must include the configurable thresholds described in the screening section, including slot activity, complete-day count, allowed internal gap, minimum duration, and candidate tie-break behavior.
 
-Micro-window configuration must expose the existing Fano-selection defaults:
+Micro-window analysis configuration must expose the existing Fano-selection defaults:
 
 ```python
 @dataclass(frozen=True)
@@ -544,7 +634,17 @@ class WindowSelectionConfig:
     confidence_level: float = 0.90
 ```
 
-The active window, base resolution, macro-horizon length, step size, day reset policy, and partial-window policy must be explicit temporal inputs. Horizon lengths and step sizes are whole calendar days. The day reset policy is required and must not be disabled so that a window can cross an inactive overnight gap.
+The active window, base resolution, macro-horizon length, step size, roll step, day reset policy, and partial-window policy must be explicit temporal inputs. Horizon lengths, tuning steps, and rolling steps are whole calendar days. The rolling configuration must expose:
+
+```python
+@dataclass(frozen=True)
+class RollingWindowConfig:
+    roll_step: timedelta | str = "1 day"
+    max_increments: int | None = None
+    prefer_shorter_horizon: bool = True
+```
+
+`roll_step="1 day"` is the default. `max_increments` is optional. `prefer_shorter_horizon` breaks ties only after the narrowest accepted micro-window has been identified. Rolling operation requires the micro recommendation policy to prefer the shorter width; passing a wider-width preference is invalid. Every increment receives the candidate macro list and recomputes both H and W. The day reset policy is required and must not be disabled so that a window can cross an inactive overnight gap.
 
 Configuration validation must reject:
 
@@ -575,7 +675,7 @@ A hurdle-model recommendation error must include the screening audit and the obs
 
 ## Expected Contribution
 
-The project provides a practical method for distinguishing a recurring operational period from inactive time and then selecting a useful sampling scale within that period. It separates three decisions: active-window discovery, macro-horizon stability, and micro-window compatibility.
+The project provides a practical method for distinguishing a recurring operational period from inactive time and for repeatedly selecting a statistically compatible sampling pair. It separates active-window discovery from the operational rolling search over candidate macro and micro windows.
 
 This approach converts raw timestamps into an auditable proposal for the daily active period, a user-reviewed active window, Poisson-like sampling diagnostics, daily count tables, and TSEDA intensity trajectories.
 
@@ -583,9 +683,11 @@ This approach converts raw timestamps into an auditable proposal for the daily a
 
 - A first-stage API that returns an auditable active window or recommends hurdle or zero-inflated modeling.
 - Explicit counts and proportions for activity outside the proposed active window.
-- A second-stage API that requires a user-approved active window and does not alter it automatically.
+- A rolling pair-selection API that requires the approved active window and candidate H/W grids.
+- At each increment, a concrete macro and narrowest Fano-compatible micro pair selected from the current data.
+- Re-estimation of both H and W after every configured roll step.
 - Micro-windows that reset at the start of each daily active interval.
-- Macro-horizon tuning measured in calendar days while retaining daily active-period boundaries.
+- Candidate macro horizons and roll steps measured in whole calendar days while retaining daily active-period boundaries.
 - Daily exports with labels based on real micro-window periods.
 - TSEDA exports sampled at the selected micro-window width inside the active interval.
 - Explicit handling of incomplete boundary days, partial windows, and inactive gaps.

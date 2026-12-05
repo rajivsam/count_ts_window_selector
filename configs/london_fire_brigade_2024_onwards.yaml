@@ -1,0 +1,9 @@
+version: 1
+dataset_name: london-fire-brigade-incidents-2024-onwards
+operation: download
+source:
+  type: http
+  url: https://data.london.gov.uk/download/em8xy/58m/LFB%20Incident%20data%20from%202024%20onwards.xlsx
+destination:
+  path: ../data/raw/london-fire-brigade-incidents-2024-onwards
+  format: csv
