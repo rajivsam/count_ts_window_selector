@@ -16,11 +16,14 @@ DEFAULT_DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 
 __all__ = [
     "DataSuitabilityError",
+    "ActiveWindowSelectionError",
     "CandidateWindowError",
     "NoPoissonCompatibleWindowError",
     "HorizonBoundaryError",
+    "ActiveWindowConfig",
     "WindowSelectionConfig",
     "HorizonRecommendationConfig",
+    "select_active_window",
     "check_data_suitability",
     "filter_candidate_windows",
     "aggregate_counts_by_window",
@@ -28,6 +31,7 @@ __all__ = [
     "compute_fano_confidence_interval",
     "select_time_window",
     "extract_horizon",
+    "extract_active_horizon",
     "evaluate_horizon",
     "rank_accepted_windows",
     "build_arrival_intensity_series",
@@ -45,6 +49,14 @@ class DataSuitabilityError(ValueError):
     """Raised when a series is not suitable for the non-hurdle workflow."""
 
 
+class ActiveWindowSelectionError(DataSuitabilityError):
+    """Raised when no defensible recurring active window can be selected."""
+
+    def __init__(self, message: str, report: Mapping[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.report = dict(report) if report is not None else {}
+
+
 class CandidateWindowError(ValueError):
     """Raised when user-provided candidate windows do not meet coverage requirements."""
 
@@ -55,6 +67,35 @@ class NoPoissonCompatibleWindowError(ValueError):
 
 class HorizonBoundaryError(ValueError):
     """Raised when a requested horizon is not fully covered by the dataset."""
+
+
+@dataclass(frozen=True)
+class ActiveWindowConfig:
+    """Configuration for selecting a recurring contiguous time-of-day block."""
+
+    min_nonzero_day_proportion: float = 0.8
+    min_slot_event_rate: float = 1.0
+    max_inactive_slots: int = 0
+    min_complete_days: int = 2
+    min_active_window: timedelta = timedelta(hours=1)
+    max_zero_slot_proportion: float = 0.1
+    tie_break: str = "longest_then_earliest"
+
+    def __post_init__(self) -> None:
+        if not 0.0 < self.min_nonzero_day_proportion <= 1.0:
+            raise ValueError("min_nonzero_day_proportion must be in (0, 1].")
+        if self.min_slot_event_rate < 0:
+            raise ValueError("min_slot_event_rate must be non-negative.")
+        if self.max_inactive_slots < 0:
+            raise ValueError("max_inactive_slots must be non-negative.")
+        if self.min_complete_days <= 0:
+            raise ValueError("min_complete_days must be positive.")
+        if self.min_active_window <= timedelta(0):
+            raise ValueError("min_active_window must be positive.")
+        if not 0.0 <= self.max_zero_slot_proportion <= 1.0:
+            raise ValueError("max_zero_slot_proportion must be between 0 and 1.")
+        if self.tie_break not in {"longest_then_earliest", "earliest"}:
+            raise ValueError("tie_break must be 'longest_then_earliest' or 'earliest'.")
 
 
 @dataclass(frozen=True)
@@ -420,6 +461,256 @@ def _load_temporal_records(
     return [item[0] for item in ordered], [item[1] for item in ordered]
 
 
+def _coerce_time_of_day(value: time | str, *, parameter: str) -> time:
+    if isinstance(value, time):
+        if value.tzinfo is not None:
+            raise ValueError(f"{parameter} must not include a timezone offset.")
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = time.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError(f"{parameter} must be an ISO time such as '08:00'.") from exc
+        if parsed.tzinfo is not None:
+            raise ValueError(f"{parameter} must not include a timezone offset.")
+        return parsed
+    raise TypeError(f"{parameter} must be a datetime.time or ISO time string.")
+
+
+def _coerce_active_window(
+    active_window: Sequence[time | str] | Mapping[str, time | str],
+) -> tuple[time, time]:
+    if isinstance(active_window, Mapping):
+        if "start" not in active_window or "end" not in active_window:
+            raise ValueError("active_window must provide 'start' and 'end' values.")
+        raw_start, raw_end = active_window["start"], active_window["end"]
+    else:
+        if len(active_window) != 2:
+            raise ValueError("active_window must contain exactly a start and end time.")
+        raw_start, raw_end = active_window
+    start = _coerce_time_of_day(raw_start, parameter="active_window start")
+    end = _coerce_time_of_day(raw_end, parameter="active_window end")
+    start_seconds = start.hour * 3600 + start.minute * 60 + start.second + start.microsecond / 1e6
+    end_seconds = end.hour * 3600 + end.minute * 60 + end.second + end.microsecond / 1e6
+    if end_seconds <= start_seconds:
+        raise ValueError("Circular active windows that cross midnight are not supported.")
+    return start, end
+
+
+def _time_label(value: time) -> str:
+    return value.strftime("%H:%M:%S" if value.second or value.microsecond else "%H:%M")
+
+
+def _active_window_mapping(
+    active_window: Sequence[time | str] | Mapping[str, time | str],
+) -> dict[str, str | bool | float]:
+    start, end = _coerce_active_window(active_window)
+    return {
+        "start": _time_label(start),
+        "end": _time_label(end),
+        "duration_seconds": _time_of_day_seconds(end) - _time_of_day_seconds(start),
+        "half_open": True,
+    }
+
+
+def _time_of_day_seconds(value: time) -> float:
+    return value.hour * 3600 + value.minute * 60 + value.second + value.microsecond / 1e6
+
+
+def select_active_window(
+    data: str | Path | Sequence[datetime | Mapping[str, Any]] | Iterable[datetime | Mapping[str, Any]],
+    *,
+    datetime_column: str = "timestamp",
+    count_column: str | None = None,
+    base_resolution: timedelta | int | float | str = "1h",
+    config: ActiveWindowConfig | None = None,
+) -> dict[str, Any]:
+    """Return a recurring daily active block or attach an audit to a hurdle-model error."""
+
+    if config is None:
+        config = ActiveWindowConfig()
+    resolution = _coerce_duration(
+        base_resolution,
+        parameter="base_resolution",
+        numeric_unit="hours",
+    )
+    resolution_seconds = resolution.total_seconds()
+    if 86400.0 % resolution_seconds != 0:
+        raise ValueError("base_resolution must divide a 24-hour day evenly.")
+
+    timestamps, supplied_counts = _load_temporal_records(
+        data,
+        datetime_column=datetime_column,
+        count_column=count_column,
+    )
+    first_day, last_day, omitted = _find_full_day_bounds(timestamps)
+    complete_days = max(0, (last_day - first_day).days + 1)
+    report: dict[str, Any] = {
+        "first_complete_day": first_day.isoformat() if complete_days else None,
+        "last_complete_day": last_day.isoformat() if complete_days else None,
+        "complete_day_count": complete_days,
+        "base_resolution": str(resolution),
+        "base_resolution_seconds": resolution_seconds,
+        "omitted_prefix": omitted["prefix"],
+        "omitted_suffix": omitted["suffix"],
+        "config": asdict(config),
+    }
+    if complete_days < config.min_complete_days:
+        report.update({"reason": "insufficient_complete_days", "candidate_runs": []})
+        raise ActiveWindowSelectionError(
+            "Too few complete calendar days are available to identify a recurring active window; "
+            "investigate a hurdle or zero-inflated model or provide more data.",
+            report,
+        )
+
+    slots_per_day = int(86400.0 // resolution_seconds)
+    profiles = np.zeros((complete_days, slots_per_day), dtype=float)
+    for timestamp, supplied_count in zip(timestamps, supplied_counts):
+        day_index = (timestamp.date() - first_day).days
+        if not 0 <= day_index < complete_days:
+            continue
+        timestamp_seconds = (
+            timestamp.hour * 3600
+            + timestamp.minute * 60
+            + timestamp.second
+            + timestamp.microsecond / 1e6
+        )
+        slot_index = int(timestamp_seconds // resolution_seconds)
+        increment = 1.0 if supplied_count is None else float(supplied_count)
+        if not np.isfinite(increment) or increment < 0:
+            raise ValueError("Count values must be finite and non-negative.")
+        profiles[day_index, slot_index] += increment
+
+    nonzero_proportions = np.mean(profiles > 0, axis=0)
+    mean_counts = np.mean(profiles, axis=0)
+    active_slots = (
+        (nonzero_proportions >= config.min_nonzero_day_proportion)
+        & (mean_counts >= config.min_slot_event_rate)
+    )
+    active_indices = np.flatnonzero(active_slots).tolist()
+    runs: list[tuple[int, int]] = []
+    if active_indices:
+        run_start = active_indices[0]
+        run_end = active_indices[0]
+        for slot_index in active_indices[1:]:
+            if slot_index - run_end - 1 <= config.max_inactive_slots:
+                run_end = slot_index
+            else:
+                runs.append((run_start, run_end + 1))
+                run_start = run_end = slot_index
+        runs.append((run_start, run_end + 1))
+
+    candidate_runs: list[dict[str, Any]] = []
+    qualified_runs: list[dict[str, Any]] = []
+    for run_index, (start_slot, end_slot) in enumerate(runs):
+        duration_seconds = (end_slot - start_slot) * resolution_seconds
+        candidate = {
+            "start": _time_label((datetime.min + timedelta(seconds=start_slot * resolution_seconds)).time()),
+            "end": _time_label((datetime.min + timedelta(seconds=end_slot * resolution_seconds)).time()),
+            "start_slot": start_slot,
+            "end_slot_exclusive": end_slot,
+            "duration_seconds": duration_seconds,
+            "meets_minimum_duration": timedelta(seconds=duration_seconds) >= config.min_active_window,
+            "inside_zero_slot_proportion": float(np.mean(profiles[:, start_slot:end_slot] == 0)),
+            "event_count": float(np.sum(profiles[:, start_slot:end_slot])),
+            "candidate_index": run_index,
+        }
+        candidate_runs.append(candidate)
+        if candidate["meets_minimum_duration"] and candidate["inside_zero_slot_proportion"] <= config.max_zero_slot_proportion:
+            qualified_runs.append(candidate)
+
+    slot_audit = []
+    for slot_index in range(slots_per_day):
+        slot_start = (datetime.min + timedelta(seconds=slot_index * resolution_seconds)).time()
+        slot_end = (datetime.min + timedelta(seconds=(slot_index + 1) * resolution_seconds)).time()
+        slot_audit.append(
+            {
+                "start": _time_label(slot_start),
+                "end": _time_label(slot_end),
+                "nonzero_day_proportion": float(nonzero_proportions[slot_index]),
+                "mean_event_count": float(mean_counts[slot_index]),
+                "active": bool(active_slots[slot_index]),
+            }
+        )
+    report["slot_audit"] = slot_audit
+    report["candidate_runs"] = candidate_runs
+
+    if not qualified_runs:
+        report.update(
+            {
+                "reason": "no_qualifying_contiguous_active_window",
+                "recommended_model": "hurdle or zero-inflated count model",
+                "full_day_zero_slot_proportion": float(np.mean(profiles == 0)),
+                "full_day_event_rate": float(np.mean(profiles)),
+            }
+        )
+        raise ActiveWindowSelectionError(
+            "No stable, sufficiently dense contiguous daily active window was found. "
+            "Investigate a hurdle or zero-inflated count model for this series.",
+            report,
+        )
+
+    if config.tie_break == "earliest":
+        selected = min(qualified_runs, key=lambda candidate: candidate["start_slot"])
+    else:
+        selected = min(
+            qualified_runs,
+            key=lambda candidate: (
+                -float(candidate["duration_seconds"]),
+                int(candidate["start_slot"]),
+            ),
+        )
+    start_slot = int(selected["start_slot"])
+    end_slot = int(selected["end_slot_exclusive"])
+    inside = profiles[:, start_slot:end_slot]
+    outside = np.concatenate((profiles[:, :start_slot], profiles[:, end_slot:]), axis=1)
+    outside_by_date = outside.sum(axis=1)
+    outside_by_slot = outside.sum(axis=0) if outside.shape[1] else np.asarray([], dtype=float)
+    outside_slot_indices = list(range(start_slot)) + list(range(end_slot, slots_per_day))
+    report.update(
+        {
+            "active_window": {
+                "start": selected["start"],
+                "end": selected["end"],
+                "duration_seconds": selected["duration_seconds"],
+                "half_open": True,
+            },
+            "selected_candidate_index": selected["candidate_index"],
+            "selection_reason": config.tie_break,
+            "inside_event_count": float(np.sum(inside)),
+            "inside_event_proportion": float(np.sum(inside) / np.sum(profiles)) if np.sum(profiles) else 0.0,
+            "outside_event_count": float(np.sum(outside)),
+            "outside_event_proportion": float(np.sum(outside) / np.sum(profiles)) if np.sum(profiles) else 0.0,
+            "inside_zero_slot_proportion": float(np.mean(inside == 0)),
+            "outside_zero_slot_proportion": float(np.mean(outside == 0)) if outside.size else None,
+            "outside_event_count_by_date": {
+                (first_day + timedelta(days=index)).isoformat(): float(value)
+                for index, value in enumerate(outside_by_date)
+            },
+            "outside_event_count_by_time_slot": {
+                slot_audit[slot_index]["start"]: float(count)
+                for slot_index, count in zip(outside_slot_indices, outside_by_slot)
+            },
+            "first_outside_timestamp": None,
+            "last_outside_timestamp": None,
+        }
+    )
+    outside_timestamps = [
+        timestamp
+        for timestamp in timestamps
+        if first_day <= timestamp.date() <= last_day
+        and not (
+            start_slot * resolution_seconds
+            <= _time_of_day_seconds(timestamp.time())
+            < end_slot * resolution_seconds
+        )
+    ]
+    if outside_timestamps:
+        report["first_outside_timestamp"] = _iso_datetime(outside_timestamps[0])
+        report["last_outside_timestamp"] = _iso_datetime(outside_timestamps[-1])
+    return report
+
+
 def extract_horizon(
     data: str | Path | Sequence[datetime | Mapping[str, Any]] | Iterable[datetime | Mapping[str, Any]],
     *,
@@ -566,24 +857,186 @@ def extract_horizon(
     }
 
 
-def evaluate_horizon(
+def extract_active_horizon(
     data: str | Path | Sequence[datetime | Mapping[str, Any]] | Iterable[datetime | Mapping[str, Any]],
-    candidate_windows: Sequence[int] | Iterable[int],
     *,
+    active_window: Sequence[time | str] | Mapping[str, time | str],
     start_date: datetime | date | str | None = None,
     horizon_window: timedelta | int | float | str | None = None,
     datetime_column: str = "timestamp",
     count_column: str | None = None,
     base_resolution: timedelta | int | float | str = "1h",
     boundary_policy: str = "error",
+) -> dict[str, Any]:
+    """Extract one approved active interval per complete calendar date."""
+
+    if boundary_policy not in {"error", "truncate"}:
+        raise ValueError("boundary_policy must be either 'error' or 'truncate'.")
+    active_start, active_end = _coerce_active_window(active_window)
+    resolution = _coerce_duration(
+        base_resolution,
+        parameter="base_resolution",
+        numeric_unit="hours",
+    )
+    resolution_seconds = resolution.total_seconds()
+    active_start_seconds = _time_of_day_seconds(active_start)
+    active_end_seconds = _time_of_day_seconds(active_end)
+    duration_seconds = active_end_seconds - active_start_seconds
+    if duration_seconds % resolution_seconds != 0:
+        raise ValueError("active_window must align to whole base-resolution intervals.")
+    if active_start_seconds % resolution_seconds != 0:
+        raise ValueError("active_window start must align to the base-resolution grid.")
+    slots_per_day = int(duration_seconds // resolution_seconds)
+
+    timestamps, supplied_counts = _load_temporal_records(
+        data,
+        datetime_column=datetime_column,
+        count_column=count_column,
+    )
+    available_start, available_last, omitted = _find_full_day_bounds(timestamps)
+    if available_start > available_last:
+        raise HorizonBoundaryError("The dataset contains no complete calendar days.")
+    available_end = available_last + timedelta(days=1)
+    requested_start_date = (
+        _coerce_datetime(start_date, parameter="start_date").date()
+        if start_date is not None
+        else available_start
+    )
+    horizon = None
+    if horizon_window is None:
+        requested_end_date = available_end
+    else:
+        horizon = _coerce_duration(
+            horizon_window,
+            parameter="horizon_window",
+            numeric_unit="days",
+        )
+        horizon_days = horizon.total_seconds() / 86400.0
+        if not horizon_days.is_integer():
+            raise ValueError("horizon_window must contain a whole number of calendar days.")
+        requested_end_date = requested_start_date + timedelta(days=int(horizon_days))
+
+    starts_before = requested_start_date < available_start
+    ends_after = requested_end_date > available_end
+    if (starts_before or ends_after) and boundary_policy == "error":
+        raise HorizonBoundaryError(
+            "Requested active-day horizon is not fully covered by the available complete-day "
+            f"bounds [{available_start.isoformat()}, {available_end.isoformat()})."
+        )
+    actual_start_date = max(requested_start_date, available_start)
+    actual_end_date = min(requested_end_date, available_end)
+    if actual_end_date <= actual_start_date:
+        raise HorizonBoundaryError("The requested active-day horizon overlaps no complete dates.")
+    included_dates = [
+        actual_start_date + timedelta(days=offset)
+        for offset in range((actual_end_date - actual_start_date).days)
+    ]
+    daily_counts = np.zeros((len(included_dates), slots_per_day), dtype=float)
+    full_day_counts = np.zeros((len(included_dates), int(86400.0 // resolution_seconds)), dtype=float)
+    date_indices = {day_value: index for index, day_value in enumerate(included_dates)}
+    inside_event_count = 0.0
+    outside_event_count = 0.0
+    for timestamp, supplied_count in zip(timestamps, supplied_counts):
+        day_index = date_indices.get(timestamp.date())
+        if day_index is None:
+            continue
+        increment = 1.0 if supplied_count is None else float(supplied_count)
+        if not np.isfinite(increment) or increment < 0:
+            raise ValueError("Count values must be finite and non-negative.")
+        timestamp_seconds = _time_of_day_seconds(timestamp.time())
+        full_slot_index = min(int(timestamp_seconds // resolution_seconds), full_day_counts.shape[1] - 1)
+        full_day_counts[day_index, full_slot_index] += increment
+        if active_start_seconds <= timestamp_seconds < active_end_seconds:
+            active_slot_index = int((timestamp_seconds - active_start_seconds) // resolution_seconds)
+            daily_counts[day_index, active_slot_index] += increment
+            inside_event_count += increment
+        else:
+            outside_event_count += increment
+
+    interval_starts = [
+        datetime.combine(day_value, active_start) + timedelta(seconds=slot * resolution_seconds)
+        for day_value in included_dates
+        for slot in range(slots_per_day)
+    ]
+    active_duration = timedelta(seconds=duration_seconds)
+    boundary_metadata = {
+        "requested_start_date": requested_start_date.isoformat(),
+        "requested_end_date": requested_end_date.isoformat(),
+        "actual_start_date": actual_start_date.isoformat(),
+        "actual_end_date": actual_end_date.isoformat(),
+        "available_start_date": available_start.isoformat(),
+        "available_end_date": available_end.isoformat(),
+        "is_complete": not (starts_before or ends_after),
+        "omitted_boundary_prefix": omitted["prefix"],
+        "omitted_boundary_suffix": omitted["suffix"],
+        "truncated_prefix_dates": max(0, (actual_start_date - requested_start_date).days),
+        "truncated_suffix_dates": max(0, (requested_end_date - actual_end_date).days),
+    }
+    flat_counts = daily_counts.reshape(-1).tolist()
+    return {
+        "evaluation_mode": "full_available_range" if horizon is None else "horizon_scoped",
+        "active_window": {
+            "start": _time_label(active_start),
+            "end": _time_label(active_end),
+            "duration_seconds": duration_seconds,
+            "half_open": True,
+        },
+        "start_date": datetime.combine(actual_start_date, active_start).isoformat(timespec="seconds"),
+        "end_date": datetime.combine(actual_end_date - timedelta(days=1), active_end).isoformat(timespec="seconds"),
+        "requested_start_date": datetime.combine(requested_start_date, active_start).isoformat(timespec="seconds"),
+        "requested_end_date": datetime.combine(requested_end_date, active_end).isoformat(timespec="seconds"),
+        "horizon_window": str(horizon) if horizon is not None else None,
+        "horizon_window_days": len(included_dates),
+        "evaluation_duration": str(active_duration * len(included_dates)),
+        "active_window_duration": str(active_duration),
+        "base_resolution": str(resolution),
+        "base_resolution_seconds": resolution_seconds,
+        "active_slots_per_day": slots_per_day,
+        "complete_day_count": len(included_dates),
+        "included_dates": [day_value.isoformat() for day_value in included_dates],
+        "is_complete": boundary_metadata["is_complete"],
+        "boundary_metadata": boundary_metadata,
+        "number_of_events": inside_event_count,
+        "inside_event_count": inside_event_count,
+        "outside_event_count": outside_event_count,
+        "number_of_base_intervals": len(flat_counts),
+        "interval_starts": interval_starts,
+        "counts": flat_counts,
+        "daily_counts": daily_counts.tolist(),
+        "full_day_observed_event_rate": float(np.mean(full_day_counts)),
+        "full_day_zero_window_proportion": float(np.mean(full_day_counts == 0)),
+        "outside_event_proportion": (
+            outside_event_count / (inside_event_count + outside_event_count)
+            if inside_event_count + outside_event_count
+            else 0.0
+        ),
+        "day_reset_policy": "reset_at_active_window_start",
+    }
+
+
+def evaluate_horizon(
+    data: str | Path | Sequence[datetime | Mapping[str, Any]] | Iterable[datetime | Mapping[str, Any]],
+    candidate_windows: Sequence[int] | Iterable[int],
+    *,
+    active_window: Sequence[time | str] | Mapping[str, time | str],
+    start_date: datetime | date | str | None = None,
+    horizon_window: timedelta | int | float | str | None = None,
+    datetime_column: str = "timestamp",
+    count_column: str | None = None,
+    base_resolution: timedelta | int | float | str = "1h",
+    boundary_policy: str = "error",
+    partial_window_policy: str = "error",
     config: WindowSelectionConfig | None = None,
 ) -> dict[str, Any]:
-    """Evaluate candidates within a bounded horizon or the full dataset range."""
+    """Evaluate candidate widths inside a user-approved daily active window."""
 
     if config is None:
         config = WindowSelectionConfig()
-    horizon = extract_horizon(
+    if partial_window_policy not in {"error", "discard"}:
+        raise ValueError("partial_window_policy must be either 'error' or 'discard'.")
+    horizon = extract_active_horizon(
         data,
+        active_window=active_window,
         start_date=start_date,
         horizon_window=horizon_window,
         datetime_column=datetime_column,
@@ -591,7 +1044,8 @@ def evaluate_horizon(
         base_resolution=base_resolution,
         boundary_policy=boundary_policy,
     )
-    counts = np.asarray(horizon["counts"], dtype=float)
+    daily_counts = np.asarray(horizon["daily_counts"], dtype=float)
+    counts = daily_counts.reshape(-1)
     try:
         suitability = check_data_suitability(
             counts,
@@ -599,8 +1053,11 @@ def evaluate_horizon(
             max_zero_window_proportion=config.max_zero_window_proportion,
         )
     except DataSuitabilityError as exc:
-        mode = "Full-range" if horizon["evaluation_mode"] == "full_range" else "Horizon-scoped"
-        raise DataSuitabilityError(f"{mode} evaluation failed suitability screening: {exc}") from exc
+        mode = "Full available-range" if horizon["evaluation_mode"] == "full_available_range" else "Horizon-scoped"
+        raise DataSuitabilityError(
+            f"{mode} evaluation of the approved active window failed suitability screening: {exc}"
+        ) from exc
+
     requested_candidates: list[int] = []
     for candidate in candidate_windows:
         try:
@@ -615,26 +1072,62 @@ def evaluate_horizon(
             )
         requested_candidates.append(window_size)
 
-    valid_candidates = filter_candidate_windows(
-        counts,
-        requested_candidates,
-        min_windows=config.min_windows,
-    )
-    valid_set = set(valid_candidates)
-    rejected_candidates = [
-        {
-            "window_size": candidate,
-            "number_of_windows": len(counts) // candidate,
-            "required_windows": config.min_windows,
-            "reason": "insufficient_coverage",
-        }
-        for candidate in sorted(set(requested_candidates))
-        if candidate not in valid_set
-    ]
+    slots_per_day = int(horizon["active_slots_per_day"])
+    active_start, _ = _coerce_active_window(active_window)
+    resolution_seconds = float(horizon["base_resolution_seconds"])
+    valid_candidates: list[int] = []
+    rejected_candidates: list[dict[str, Any]] = []
+    candidate_aggregates: dict[int, np.ndarray] = {}
+    for candidate in sorted(set(requested_candidates)):
+        windows_per_day = slots_per_day // candidate
+        total_windows = windows_per_day * int(horizon["complete_day_count"])
+        remainder_slots = slots_per_day % candidate
+        rejection_reason = None
+        if remainder_slots and partial_window_policy == "error":
+            rejection_reason = "active_window_not_evenly_divisible"
+        elif total_windows < config.min_windows:
+            rejection_reason = "insufficient_coverage"
+        if rejection_reason is not None:
+            rejected_candidates.append(
+                {
+                    "window_size": candidate,
+                    "number_of_windows": total_windows,
+                    "complete_windows_per_day": windows_per_day,
+                    "required_windows": config.min_windows,
+                    "remainder_base_intervals_per_day": remainder_slots,
+                    "partial_window_policy": partial_window_policy,
+                    "reason": rejection_reason,
+                }
+            )
+            continue
+        if windows_per_day == 0:
+            rejected_candidates.append(
+                {
+                    "window_size": candidate,
+                    "number_of_windows": 0,
+                    "required_windows": config.min_windows,
+                    "remainder_base_intervals_per_day": slots_per_day,
+                    "reason": "window_exceeds_active_window",
+                }
+            )
+            continue
+        aggregated_by_day = [
+            day[: windows_per_day * candidate].reshape(windows_per_day, candidate).sum(axis=1)
+            for day in daily_counts
+        ]
+        aggregated = np.concatenate(aggregated_by_day)
+        valid_candidates.append(candidate)
+        candidate_aggregates[candidate] = aggregated
+
+    if not valid_candidates:
+        raise CandidateWindowError(
+            "No candidate micro-window satisfies daily divisibility and coverage requirements "
+            f"for {slots_per_day} active slots per day and min_windows={config.min_windows}."
+        )
 
     candidates: list[dict[str, Any]] = []
     for window_size in valid_candidates:
-        aggregated = aggregate_counts_by_window(counts, window_size)
+        aggregated = candidate_aggregates[window_size]
         fano = compute_fano_factor(aggregated)
         interval = compute_fano_confidence_interval(
             aggregated,
@@ -643,11 +1136,21 @@ def evaluate_horizon(
         lower = float(interval["fano_lower"])
         upper = float(interval["fano_upper"])
         fano_value = float(fano["fano_factor"])
-        accepted = lower <= fano_value <= upper
+        labels = []
+        for index in range(slots_per_day // window_size):
+            label_start = datetime.combine(date.min, active_start) + timedelta(
+                seconds=index * window_size * resolution_seconds
+            )
+            label_end = label_start + timedelta(seconds=window_size * resolution_seconds)
+            labels.append(f"{label_start:%H:%M}-{label_end:%H:%M}")
         candidates.append(
             {
                 "window_size": int(window_size),
+                "sampling_period_seconds": window_size * resolution_seconds,
                 "number_of_windows": int(len(aggregated)),
+                "complete_windows_per_day": slots_per_day // window_size,
+                "remainder_base_intervals_per_day": slots_per_day % window_size,
+                "time_period_labels": labels,
                 "mean_count": float(fano["mean_count"]),
                 "sample_variance": float(fano["variance"]),
                 "variance": float(fano["variance"]),
@@ -656,7 +1159,7 @@ def evaluate_horizon(
                 "fano_upper": upper,
                 "confidence_band_width": upper - lower,
                 "confidence_level": config.confidence_level,
-                "accepted": accepted,
+                "accepted": lower <= fano_value <= upper,
             }
         )
 
@@ -664,19 +1167,16 @@ def evaluate_horizon(
     ranked_candidates = rank_accepted_windows(accepted_candidates)
     diagnostics: dict[str, Any] = {"global_non_stationarity_suspected": False}
     if (
-        horizon["evaluation_mode"] == "full_range"
+        horizon["evaluation_mode"] == "full_available_range"
         and not accepted_candidates
-        and any(
-            float(candidate["fano_factor"]) > float(candidate["fano_upper"])
-            for candidate in candidates
-        )
+        and any(float(candidate["fano_factor"]) > float(candidate["fano_upper"]) for candidate in candidates)
     ):
         diagnostics = {
             "global_non_stationarity_suspected": True,
             "message": (
-                "No full-range candidate was accepted because observed dispersion exceeded "
-                "the Poisson upper bound. Global non-stationarity may have inflated the "
-                "sample variance; evaluate bounded local macro-horizons with the two-stage workflow."
+                "No full available-range active-period candidate was accepted because dispersion "
+                "exceeded the upper bound. Evaluate bounded macro-horizons with the two-stage workflow "
+                "to limit regime mixing."
             ),
         }
     return {
@@ -687,6 +1187,7 @@ def evaluate_horizon(
         "suitability_diagnostics": suitability,
         "min_windows": config.min_windows,
         "confidence_level": config.confidence_level,
+        "partial_window_policy": partial_window_policy,
         "requested_candidate_windows": requested_candidates,
         "candidate_windows": candidates,
         "valid_candidate_windows": valid_candidates,
@@ -739,23 +1240,26 @@ def build_arrival_intensity_series(
     data: str | Path | Sequence[datetime | Mapping[str, Any]] | Iterable[datetime | Mapping[str, Any]],
     *,
     window_size: int,
+    active_window: Sequence[time | str] | Mapping[str, time | str],
     start_date: datetime | date | str | None = None,
     horizon_window: timedelta | int | float | str | None = None,
     datetime_column: str = "timestamp",
     count_column: str | None = None,
     base_resolution: timedelta | int | float | str = "1h",
     boundary_policy: str = "error",
+    partial_window_policy: str = "error",
     rate_unit: str = "hour",
 ) -> dict[str, Any]:
-    """Build chronological non-overlapping arrival rates for a selected window."""
+    """Build active-period arrival intensities with a daily reset."""
 
-    if isinstance(window_size, bool) or not isinstance(window_size, (int, np.integer)):
+    if isinstance(window_size, bool) or not isinstance(window_size, (int, np.integer)) or window_size <= 0:
         raise ValueError("window_size must be a positive integer.")
-    if window_size <= 0:
-        raise ValueError("window_size must be a positive integer.")
+    if partial_window_policy not in {"error", "discard"}:
+        raise ValueError("partial_window_policy must be either 'error' or 'discard'.")
 
-    horizon = extract_horizon(
+    horizon = extract_active_horizon(
         data,
+        active_window=active_window,
         start_date=start_date,
         horizon_window=horizon_window,
         datetime_column=datetime_column,
@@ -763,45 +1267,68 @@ def build_arrival_intensity_series(
         base_resolution=base_resolution,
         boundary_policy=boundary_policy,
     )
-    counts = np.asarray(horizon["counts"], dtype=float)
-    aggregated = aggregate_counts_by_window(counts, int(window_size))
-    complete_windows = len(aggregated)
+    slots_per_day = int(horizon["active_slots_per_day"])
+    remainder = slots_per_day % int(window_size)
+    if remainder and partial_window_policy == "error":
+        raise CandidateWindowError(
+            f"window_size {window_size} does not divide the active window evenly; "
+            f"it leaves {remainder} base-resolution intervals per day."
+        )
+    windows_per_day = slots_per_day // int(window_size)
+    if windows_per_day == 0:
+        raise CandidateWindowError("window_size exceeds the approved active window.")
+
     window_duration_seconds = float(horizon["base_resolution_seconds"]) * int(window_size)
-    rate_units = {
-        "second": 1.0,
-        "minute": 60.0,
-        "hour": 3600.0,
-        "day": 86400.0,
-    }
+    rate_units = {"second": 1.0, "minute": 60.0, "hour": 3600.0, "day": 86400.0}
     if rate_unit not in rate_units:
         raise ValueError("rate_unit must be one of: second, minute, hour, day.")
     normalizer = window_duration_seconds / rate_units[rate_unit]
-    rows = [
-        {
-            "window_start": horizon["interval_starts"][
-                index * int(window_size)
-            ].isoformat(timespec="seconds"),
-            "window_midpoint": (
-                horizon["interval_starts"][index * int(window_size)]
-                + timedelta(seconds=window_duration_seconds / 2.0)
-            ).isoformat(timespec="seconds"),
-            "arrival_intensity": float(value / normalizer),
-        }
-        for index, value in enumerate(aggregated)
-    ]
+    daily_counts = np.asarray(horizon["daily_counts"], dtype=float)
+    rows: list[dict[str, Any]] = []
+    active_start, _ = _coerce_active_window(active_window)
+    for date_index, day_value in enumerate(horizon["included_dates"]):
+        day = date.fromisoformat(day_value)
+        complete_counts = daily_counts[date_index, : windows_per_day * int(window_size)].reshape(
+            windows_per_day, int(window_size)
+        ).sum(axis=1)
+        for window_index, count in enumerate(complete_counts):
+            start = datetime.combine(day, active_start) + timedelta(
+                seconds=window_index * window_duration_seconds
+            )
+            rows.append(
+                {
+                    "window_start": start.isoformat(timespec="seconds"),
+                    "window_end": (start + timedelta(seconds=window_duration_seconds)).isoformat(timespec="seconds"),
+                    "window_midpoint": (start + timedelta(seconds=window_duration_seconds / 2.0)).isoformat(timespec="seconds"),
+                    "arrival_intensity": float(count / normalizer),
+                    "active_period_label": f"{start:%H:%M}-{start + timedelta(seconds=window_duration_seconds):%H:%M}",
+                }
+            )
     return {
         "evaluation_mode": horizon["evaluation_mode"],
         "start_date": horizon["start_date"],
         "end_date": horizon["end_date"],
+        "active_window": horizon["active_window"],
         "window_size": int(window_size),
         "base_resolution": horizon["base_resolution"],
         "sampling_period_seconds": window_duration_seconds,
         "sampling_period": str(timedelta(seconds=window_duration_seconds)),
         "intensity_unit": f"arrivals per {rate_unit}",
-        "number_of_complete_windows": complete_windows,
-        "remainder_base_intervals": len(counts) - complete_windows * int(window_size),
+        "number_of_complete_windows": len(rows),
+        "complete_windows_per_day": windows_per_day,
+        "remainder_base_intervals": remainder * int(horizon["complete_day_count"]),
+        "remainder_base_intervals_per_day": remainder,
+        "partial_window_policy": partial_window_policy,
+        "outside_event_count": horizon["outside_event_count"],
+        "outside_event_proportion": horizon["outside_event_proportion"],
+        "boundary_metadata": horizon["boundary_metadata"],
+        "omitted_prefix": horizon["boundary_metadata"]["omitted_boundary_prefix"],
+        "omitted_suffix": horizon["boundary_metadata"]["omitted_boundary_suffix"],
+        "day_reset_policy": horizon["day_reset_policy"],
+        "rollover_policy": "next_row_starts_at_next_day_active_window",
+        "macro_horizon_window": horizon["horizon_window"],
         "rows": rows,
-        "columns": ["window_start", "window_midpoint", "arrival_intensity"],
+        "columns": ["window_midpoint", "arrival_intensity"],
     }
 
 
@@ -809,6 +1336,7 @@ def save_tseda_arrival_intensity_series(
     data: str | Path | Sequence[datetime | Mapping[str, Any]] | Iterable[datetime | Mapping[str, Any]],
     *,
     window_size: int,
+    active_window: Sequence[time | str] | Mapping[str, time | str],
     output_path: str | Path,
     start_date: datetime | date | str | None = None,
     horizon_window: timedelta | int | float | str | None = None,
@@ -816,6 +1344,7 @@ def save_tseda_arrival_intensity_series(
     count_column: str | None = None,
     base_resolution: timedelta | int | float | str = "1h",
     boundary_policy: str = "error",
+    partial_window_policy: str = "error",
     rate_unit: str = "hour",
 ) -> dict[str, Any]:
     """Save one selected-window intensity trajectory as a TSEDA two-column CSV."""
@@ -823,12 +1352,14 @@ def save_tseda_arrival_intensity_series(
     summary = build_arrival_intensity_series(
         data,
         window_size=window_size,
+        active_window=active_window,
         start_date=start_date,
         horizon_window=horizon_window,
         datetime_column=datetime_column,
         count_column=count_column,
         base_resolution=base_resolution,
         boundary_policy=boundary_policy,
+        partial_window_policy=partial_window_policy,
         rate_unit=rate_unit,
     )
     destination = Path(output_path)
@@ -890,7 +1421,19 @@ def plot_arrival_intensity(
         ) from exc
 
     figure, axis = plt.subplots(figsize=(12, 4.5))
-    axis.plot(window_starts, intensities, marker="o", linewidth=1.5, markersize=3)
+    segment_starts: list[datetime] = []
+    segment_intensities: list[float] = []
+    previous_date: date | None = None
+    for sample_time, sample_intensity in zip(window_starts, intensities):
+        if previous_date is not None and sample_time.date() != previous_date:
+            axis.plot(segment_starts, segment_intensities, marker="o", linewidth=1.5, markersize=3)
+            segment_starts = []
+            segment_intensities = []
+        segment_starts.append(sample_time)
+        segment_intensities.append(sample_intensity)
+        previous_date = sample_time.date()
+    if segment_starts:
+        axis.plot(segment_starts, segment_intensities, marker="o", linewidth=1.5, markersize=3)
     axis.set_title(title or "Arrival Intensity Variation Over Time")
     axis.set_xlabel(
         "Window midpoint" if time_coordinate == "window_midpoint" else "Window start"
@@ -914,14 +1457,16 @@ def tune_horizon_windows(
     candidate_horizons: Sequence[timedelta | int | float | str],
     candidate_windows: Sequence[int] | Iterable[int],
     *,
+    active_window: Sequence[time | str] | Mapping[str, time | str],
     step_size: timedelta | int | float | str = "1d",
     datetime_column: str = "timestamp",
     count_column: str | None = None,
     base_resolution: timedelta | int | float | str = "1h",
     boundary_policy: str = "error",
+    partial_window_policy: str = "error",
     config: WindowSelectionConfig | None = None,
 ) -> list[dict[str, Any]]:
-    """Compare horizon lengths by repeatedly evaluating complete sliding horizons."""
+    """Compare calendar-day macro-horizons within one approved active window."""
 
     if config is None:
         config = WindowSelectionConfig()
@@ -941,8 +1486,12 @@ def tune_horizon_windows(
         for timestamp, value in zip(timestamps, values)
     ]
     candidate_micro_windows = list(candidate_windows)
-    source_end = timestamps[-1]
+    available_start, available_last, _ = _find_full_day_bounds(timestamps)
+    available_end = available_last + timedelta(days=1)
     step = _coerce_duration(step_size, parameter="step_size", numeric_unit="days")
+    step_days = step.total_seconds() / 86400.0
+    if not step_days.is_integer():
+        raise ValueError("step_size must contain a whole number of calendar days.")
     summaries: list[dict[str, Any]] = []
 
     for raw_horizon in candidate_horizons:
@@ -951,7 +1500,10 @@ def tune_horizon_windows(
             parameter="candidate_horizon",
             numeric_unit="days",
         )
-        start = timestamps[0]
+        horizon_days = horizon.total_seconds() / 86400.0
+        if not horizon_days.is_integer():
+            raise ValueError("candidate_horizon must contain a whole number of calendar days.")
+        start = available_start
         attempted = 0
         suitability_valid = 0
         suitability_failed = 0
@@ -961,18 +1513,20 @@ def tune_horizon_windows(
         dispersion_deviations: list[float] = []
         accepted_results: list[dict[str, Any]] = []
 
-        while start + horizon <= source_end:
+        while datetime.combine(start, time.min) + horizon <= datetime.combine(available_end, time.min):
             attempted += 1
             try:
                 result = evaluate_horizon(
                     records,
                     candidate_micro_windows,
+                    active_window=active_window,
                     start_date=start,
                     horizon_window=horizon,
                     datetime_column=datetime_column,
                     count_column=count_column,
                     base_resolution=base_resolution,
                     boundary_policy=boundary_policy,
+                    partial_window_policy=partial_window_policy,
                     config=config,
                 )
             except DataSuitabilityError:
@@ -993,8 +1547,10 @@ def tune_horizon_windows(
         summaries.append(
             {
                 "horizon_window": str(horizon),
-                "horizon_window_days": horizon.total_seconds() / 86400.0,
+                "horizon_window_days": horizon_days,
+                "active_window": _active_window_mapping(active_window),
                 "step_size": str(step),
+                "step_size_days": step_days,
                 "attempted_horizons": attempted,
                 "suitability_valid_horizons": suitability_valid,
                 "suitability_failed_horizons": suitability_failed,
@@ -1301,37 +1857,6 @@ def _parse_timestamp(raw_value: str) -> datetime:
     raise ValueError(f"Could not parse timestamp value: {raw_value!r}")
 
 
-def _load_event_timestamps(
-    data_file: str | Path | None = None,
-    *,
-    data_dir: str | Path | None = None,
-    timestamp_column: str = "timestamp",
-) -> list[datetime]:
-    """Load a timestamp column from a CSV file."""
-
-    path = _resolve_data_file(data_file, data_dir=data_dir)
-    with path.open("r", newline="") as handle:
-        reader = csv.DictReader(handle)
-        if reader.fieldnames is None:
-            raise ValueError(f"The file {path} does not appear to contain a CSV header row.")
-
-        if timestamp_column not in reader.fieldnames:
-            if len(reader.fieldnames) == 1 and reader.fieldnames[0].strip().lower() == timestamp_column:
-                values = [row[reader.fieldnames[0]] for row in reader]
-            else:
-                raise ValueError(
-                    f"Expected a '{timestamp_column}' column in {path}, found {reader.fieldnames}."
-                )
-        else:
-            values = [row[timestamp_column] for row in reader]
-
-    timestamps = [_parse_timestamp(value) for value in values if str(value).strip()]
-    if not timestamps:
-        raise ValueError(f"No valid timestamps were found in {path}.")
-
-    return sorted(timestamps)
-
-
 def _find_full_day_bounds(timestamps: Sequence[datetime]) -> tuple[date, date, dict[str, object | None]]:
     """Return the first and last full calendar days in the data and any omitted partial days."""
 
@@ -1375,76 +1900,78 @@ def build_daily_window_table(
     data_file: str | Path | None = None,
     *,
     window_size_hours: int = 1,
+    active_window: Sequence[time | str] | Mapping[str, time | str],
+    start_date: datetime | date | str | None = None,
+    horizon_window: timedelta | int | float | str | None = None,
     data_dir: str | Path | None = None,
     timestamp_column: str = "timestamp",
     output_path: str | Path | None = None,
+    boundary_policy: str = "error",
+    partial_window_policy: str = "error",
 ) -> dict[str, object]:
-    """Build a daily tabular export with one row per day and one column per time-window block.
+    """Build one daily row of period-labelled counts inside an approved active window."""
 
-    The method starts at the first full calendar day and ends at the last full calendar day.
-    Any leading or trailing partial days are omitted and reported in the returned metadata.
-    """
-
-    if window_size_hours <= 0:
+    if isinstance(window_size_hours, bool) or not isinstance(window_size_hours, int) or window_size_hours <= 0:
         raise ValueError("window_size_hours must be a positive integer.")
-    if 24 % window_size_hours != 0:
-        raise ValueError("window_size_hours must divide evenly into 24 hours to form a full day table.")
-
     source_path = _resolve_data_file(data_file, data_dir=data_dir)
-    timestamps = _load_event_timestamps(source_path, timestamp_column=timestamp_column)
-    first_full_day, last_full_day, omitted = _find_full_day_bounds(timestamps)
-
-    if first_full_day > last_full_day:
-        raise ValueError(
-            "The dataset does not contain a full day of timestamps after trimming partial calendar days. "
-            "Please provide a longer observation period."
+    series = build_arrival_intensity_series(
+        source_path,
+        window_size=window_size_hours,
+        active_window=active_window,
+        start_date=start_date,
+        horizon_window=horizon_window,
+        datetime_column=timestamp_column,
+        base_resolution="1h",
+        boundary_policy=boundary_policy,
+        partial_window_policy=partial_window_policy,
+    )
+    windows_per_day = int(series["complete_windows_per_day"])
+    period_labels = list(dict.fromkeys(row["active_period_label"] for row in series["rows"][:windows_per_day]))
+    rows_by_date: dict[str, dict[str, object]] = {}
+    for row in series["rows"]:
+        day = str(row["window_start"])[:10]
+        output_row = rows_by_date.setdefault(day, {"date": day})
+        output_row[str(row["active_period_label"])] = int(
+            round(float(row["arrival_intensity"]) * window_size_hours)
         )
-
-    windows_per_day = 24 // window_size_hours
-    day_totals: dict[date, list[int]] = {
-        day: [0 for _ in range(windows_per_day)] for day in (first_full_day + timedelta(days=i) for i in range((last_full_day - first_full_day).days + 1))
-    }
-
-    for ts in timestamps:
-        current_day = ts.date()
-        if current_day < first_full_day or current_day > last_full_day:
-            continue
-        day_start = datetime.combine(current_day, time.min)
-        elapsed_seconds = (ts - day_start).total_seconds()
-        window_index = int(elapsed_seconds // (window_size_hours * 3600))
-        if 0 <= window_index < windows_per_day:
-            day_totals[current_day][window_index] += 1
-
-    columns = [f"window_{idx:02d}" for idx in range(windows_per_day)]
-    rows: list[dict[str, object]] = []
-    for day in [first_full_day + timedelta(days=i) for i in range((last_full_day - first_full_day).days + 1)]:
-        row: dict[str, object] = {"date": day.isoformat()}
-        for idx, value in enumerate(day_totals[day]):
-            row[f"window_{idx:02d}"] = int(value)
-        rows.append(row)
+    rows = list(rows_by_date.values())
 
     if output_path is None:
-        output_path = source_path.parent / f"{source_path.stem}_daily_window_{window_size_hours}h.csv"
+        output_path = source_path.parent / f"{source_path.stem}_daily_active_window_{window_size_hours}h.csv"
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-
     with output_path.open("w", newline="") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["date", *columns])
+        writer.writerow(["date", *period_labels])
         for row in rows:
-            writer.writerow([row["date"], *[row[column] for column in columns]])
+            writer.writerow([row["date"], *[row[column] for column in period_labels]])
 
+    included_dates = [str(row["date"]) for row in rows]
     return {
         "source_file": str(source_path),
         "output_file": str(output_path),
+        "active_window": series["active_window"],
         "window_size_hours": int(window_size_hours),
-        "windows_per_day": int(windows_per_day),
-        "first_full_day": first_full_day.isoformat(),
-        "last_full_day": last_full_day.isoformat(),
-        "omitted_prefix": omitted.get("prefix"),
-        "omitted_suffix": omitted.get("suffix"),
+        "windows_per_day": windows_per_day,
+        "window_boundaries": [
+            (row["active_period_label"], row["window_start"], row["window_end"])
+            for row in series["rows"][:windows_per_day]
+        ],
+        "first_full_day": included_dates[0],
+        "last_full_day": included_dates[-1],
+        "outside_event_count": series["outside_event_count"],
+        "outside_event_proportion": series["outside_event_proportion"],
+        "evaluation_mode": series["evaluation_mode"],
+        "horizon_window": horizon_window,
+        "requested_macro_start": series["boundary_metadata"]["requested_start_date"],
+        "requested_macro_end": series["boundary_metadata"]["requested_end_date"],
+        "omitted_prefix": series["omitted_prefix"],
+        "omitted_suffix": series["omitted_suffix"],
+        "day_reset_policy": series["day_reset_policy"],
+        "rollover_policy": series["rollover_policy"],
+        "partial_window_policy": partial_window_policy,
         "rows": rows,
-        "columns": columns,
+        "columns": period_labels,
     }
 
 
@@ -1452,78 +1979,45 @@ def teseda_export(
     data_file: str | Path | None = None,
     *,
     window_size_hours: int = 1,
+    active_window: Sequence[time | str] | Mapping[str, time | str],
+    start_date: datetime | date | str | None = None,
+    horizon_window: timedelta | int | float | str | None = None,
     data_dir: str | Path | None = None,
     timestamp_column: str = "timestamp",
     output_path: str | Path | None = None,
-    intensity_unit: str | None = None,
+    boundary_policy: str = "error",
+    intensity_unit: str = "arrivals per hour",
+    partial_window_policy: str = "error",
 ) -> dict[str, object]:
-    """Create a two-column TSEDA-ready export: window_start and arrival_intensity.
+    """Create active-period TSEDA samples labelled at each window midpoint."""
 
-    The arrival intensity is normalized to a per-hour rate: count / window_size_hours.
-    The output includes the sampling period (the selected window width) and the intensity unit.
-    """
-
-    if window_size_hours <= 0:
+    if isinstance(window_size_hours, bool) or not isinstance(window_size_hours, int) or window_size_hours <= 0:
         raise ValueError("window_size_hours must be a positive integer.")
-    if 24 % window_size_hours != 0:
-        raise ValueError("window_size_hours must divide evenly into 24 hours to produce a regular daily grid.")
-
     source_path = _resolve_data_file(data_file, data_dir=data_dir)
-    timestamps = _load_event_timestamps(source_path, timestamp_column=timestamp_column)
-    first_full_day, last_full_day, omitted = _find_full_day_bounds(timestamps)
-
-    if first_full_day > last_full_day:
-        raise ValueError(
-            "The dataset does not contain a full day of timestamps after trimming partial calendar days. "
-            "Please provide a longer observation period."
-        )
-
-    windows_per_day = 24 // window_size_hours
-    day_range = [first_full_day + timedelta(days=i) for i in range((last_full_day - first_full_day).days + 1)]
-    rows: list[dict[str, object]] = []
-
-    for day in day_range:
-        day_start = datetime.combine(day, time.min)
-        for idx in range(windows_per_day):
-            window_start = day_start + timedelta(hours=idx * window_size_hours)
-            window_end = window_start + timedelta(hours=window_size_hours)
-            count = 0
-            for ts in timestamps:
-                if ts.date() != day:
-                    continue
-                if window_start <= ts < window_end:
-                    count += 1
-            intensity = count / float(window_size_hours)
-            rows.append({
-                "window_start": window_start.isoformat(timespec="seconds"),
-                "arrival_intensity": float(intensity),
-            })
-
     if output_path is None:
-        output_path = source_path.parent / f"{source_path.stem}_teseda_{window_size_hours}h.csv"
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    with output_path.open("w", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["window_start", "arrival_intensity"])
-        for row in rows:
-            writer.writerow([row["window_start"], row["arrival_intensity"]])
-
-    if intensity_unit is None:
-        intensity_unit = "arrivals per hour"
-
+        output_path = source_path.parent / f"{source_path.stem}_active_teseda_{window_size_hours}h.csv"
+    summary = save_tseda_arrival_intensity_series(
+        source_path,
+        window_size=window_size_hours,
+        active_window=active_window,
+        output_path=output_path,
+        start_date=start_date,
+        horizon_window=horizon_window,
+        datetime_column=timestamp_column,
+        base_resolution="1h",
+        boundary_policy=boundary_policy,
+        partial_window_policy=partial_window_policy,
+        rate_unit="hour",
+    )
+    included_dates = [row["window_start"][:10] for row in summary["rows"]]
     return {
+        **summary,
         "source_file": str(source_path),
-        "output_file": str(output_path),
         "sampling_period_hours": int(window_size_hours),
         "sampling_period": f"{window_size_hours} hours",
         "intensity_unit": intensity_unit,
-        "first_full_day": first_full_day.isoformat(),
-        "last_full_day": last_full_day.isoformat(),
-        "omitted_prefix": omitted.get("prefix"),
-        "omitted_suffix": omitted.get("suffix"),
-        "rows": rows,
+        "first_full_day": included_dates[0],
+        "last_full_day": included_dates[-1],
     }
 
 

@@ -6,29 +6,27 @@ requirements specification.
 
 ## Scope of the Current Iteration
 
-The current iteration of this project is limited to higher-event-rate time series, where relevant observation windows are identified using the sample Fano factor. The workflow is intended for count data that are sufficiently dense for Poisson-like or near-Poisson behavior to be informative after the required suitability checks.
+The current iteration is limited to higher-event-rate time series for which a Poisson-like approximation can be useful. The workflow has two separate public APIs:
 
-Low-event-rate and zero-heavy series require a different modeling approach, such as hurdle or zero-inflated count models. That workflow remains outside the scope of this iteration.
+1. **Active-window screening API.** It analyzes the repeating pattern within a calendar day. It either returns a proposed active window or raises an error that recommends investigating a hurdle or zero-inflated model. It also reports the activity excluded from the proposed window so the user can judge the trade-off.
+2. **Micro-window selection API.** It accepts a daily active window supplied by the user after review. It evaluates candidate micro-window widths only within that active window on each complete day. It never selects or changes the active window automatically.
 
-The system supports two complementary, non-conflicting analytical modes:
+The active window is a half-open time-of-day interval, such as `[08:00, 23:00)`. It may repeat on each calendar date, but one day's analysis must not join an inactive period from the previous or next day. A user-approved active interval constitutes an operational day for this workflow.
 
-1. **Two-Stage Local Evaluation (Default):** Evaluates candidate observation windows within bounded, locally stationary macro-horizons. By separating the macro-horizon used for local stationarity from the micro-window used for count aggregation, the design reduces the risk that seasonal drift or other long-term non-stationarity will inflate sample variance and distort short-term Poisson diagnostics.
-2. **Single-Stage Full-Range Evaluation:** Evaluates candidate observation windows across the entire available dataset (`horizon_window = None`) under a single global horizon. This mode selects a window width under which counts within each window follow a homogeneous Poisson process while allowing arrival intensity to vary across consecutive time-ordered windows.
+Low-event-rate and zero-heavy series need a different model. If a stable, sufficiently active interval cannot be found, the package must direct the user toward hurdle or zero-inflated count modeling. That modeling workflow remains outside the scope of this iteration.
 
 ## Overview
 
-Count time series arise in many operational settings, including hospital admissions, emergency response demand, and retail transactions. In these applications, planning depends on estimating the expected number of events over a meaningful time window.
+Count data arise in many operational settings, including hospital admissions, emergency response demand, and retail transactions. Some settings are active for only part of each day. Including predictable inactive hours can make an otherwise suitable process appear sparse or zero-inflated.
 
-Real-world arrival rates often change over time, so applying a single global interval may not always provide a representative estimate. To address both local non-stationarity and global piecewise-homogeneous modeling, this project provides two workflows built on the same statistical core:
+The package therefore separates two decisions:
 
-1. **Two-Stage Procedure (Macro-Horizon + Micro-Window):**
-   - Select a bounded macro-horizon, `horizon_window`, over which the process is assumed to be locally stationary.
-   - Evaluate candidate micro-window widths within that macro-horizon to identify scales that are consistent with Poisson behavior.
-2. **Single-Stage Procedure (Full-Range Homogeneous Window):**
-   - Evaluate candidate observation window widths directly over the entire dataset range (`horizon_window = None`).
-   - Identify a window scale that behaves as a homogeneous Poisson process within individual windows, and arrange those windows in chronological order to observe how arrival intensity varies over time.
+1. determine whether a recurring daily active window exists; and
+2. select a Poisson-compatible sampling window inside that user-approved active window.
 
-The sample Fano factor is the primary diagnostic in both modes:
+The first API reports a proposed daily operational period and the events outside it. The user reviews that result and explicitly passes an active window to the second API. The second API may still evaluate a bounded macro-horizon of several days. A macro-horizon of seven days means seven calendar dates, each represented by its approved active interval.
+
+The sample Fano factor is the primary micro-window diagnostic:
 
 \[
 F = \frac{S^2}{\bar{N}}
@@ -38,60 +36,65 @@ where \(\bar{N}\) is the mean count and \(S^2\) is the sample variance. Under a 
 
 ## Problem Statement
 
-Many planning decisions require forecasts based on counts aggregated over time. Hospital operations may require estimates of admissions and capacity, public safety agencies may plan around call volume by shift, and retailers may forecast demand by operational period.
+Planning systems need event counts at a useful time scale. A dataset may contain many events during operating hours but almost none overnight. If the analysis treats all 24 hours as active, those predictable inactive periods can create excessive zeros and distort a Poisson compatibility test.
 
-These processes are often non-homogeneous. Depending on the operational goal and dataset characteristics, analysts need two capabilities:
+The project addresses two distinct questions:
 
-- **Local Horizon Scoping:** Distinguishing the macro-horizon over which local behavior is estimated from the micro-window whose Poisson compatibility is evaluated, preventing seasonal or long-term drift from inflating variance.
-- **Full-Range Piecewise-Homogeneous Modeling:** Selecting a single window width across the entire dataset where each window captures a homogeneous Poisson arrival rate, enabling time-ordered intensity tracking across the full observation span.
+- Is there a recurring, sufficiently dense active period within each day?
+- If the user approves that period, what micro-window width is compatible with Poisson-like counts inside it?
+
+The project may also ask over how many calendar dates the micro-window result remains stable. That macro-horizon question is separate from active-window selection.
 
 ## Project Objective
 
-This project will provide a modular, reproducible method for:
+This project will provide a modular and reproducible method for:
 
-1. Extracting a complete, bounded temporal subset—or the full available dataset bounds—from timestamped events or a timestamp-indexed count series.
-2. Constructing complete base-resolution counts, including explicit zero-count intervals.
-3. Screening the extracted range for suitability before Fano-factor analysis.
-4. Filtering candidate window widths using a minimum observation-coverage rule.
-5. Computing sample Fano factors and chi-square confidence bands around the Poisson reference value of 1.
-6. Supporting both:
-   - **Two-stage evaluation:** Repeating the evaluation statelessly across a dataset to calibrate the `horizon_window` hyperparameter; and
-   - **Single-stage evaluation:** Selecting a homogeneous Poisson window width directly across the entire dataset range.
-7. Exporting planning-ready daily count tables, TSEDA-style intensity series, and chronological arrival-intensity plots.
+1. Building a complete base-resolution count profile across the day, including zero intervals.
+2. Finding a stable contiguous active period or rejecting the series for this non-hurdle workflow.
+3. Reporting event counts and event proportions outside the proposed active period.
+4. Accepting a user-approved active window as an explicit input to micro-window analysis.
+5. Screening the active intervals for sparsity and zero inflation.
+6. Filtering candidate micro-window widths by coverage and daily boundary rules.
+7. Computing sample Fano factors and confidence bands.
+8. Tuning macro-horizons without joining adjacent days across inactive periods.
+9. Exporting active-window-based daily tables and TSEDA-style intensity series.
 
 ## Architectural Principles
 
-The analysis must be decomposed into modular, stateless components. Temporal subsetting, data suitability screening, candidate-window evaluation, and reporting must not depend on hidden state from earlier evaluations.
+The analysis must use modular, stateless components. Active-window screening, temporal extraction, micro-window evaluation, horizon tuning, and reporting must not depend on hidden state.
 
-The selector must not retain a current horizon internally:
-
-- For **two-stage analysis**, clients advance `start_date` externally and invoke the same horizon-scoped workflow repeatedly.
-- For **single-stage full-range analysis**, clients pass `horizon_window = None` (or invoke the full-range wrapper) to evaluate the entire dataset bounds in a single stateless pass.
+The active-window screening API must run before micro-window selection. Its result is advisory. It must not automatically become the active window used by later APIs. The user must explicitly review and supply the approved active window.
 
 The design should distinguish the following terms:
 
 - **Event data:** Individual timestamped arrivals.
 - **Count series:** Timestamp-indexed, non-negative counts at a regular base resolution.
-- **Base resolution:** The smallest regular sampling interval used to construct the input count series, such as one hour.
-- **Candidate micro-window (or candidate window):** A proposed aggregation width expressed as a positive integer number of base-resolution intervals.
-- **Macro-horizon:** The bounded interval over which suitability and Fano diagnostics are evaluated.
-- **`horizon_window`:** The duration of a macro-horizon, or `None` when evaluating the entire dataset range.
-- **Complete horizon:** A horizon whose requested half-open interval is fully covered by the source data.
+- **Base resolution:** The smallest regular sampling interval, such as one hour.
+- **Time-of-day slot:** A base-resolution interval measured relative to the calendar date, such as 08:00 to 09:00.
+- **Daily active window:** A user-approved, contiguous half-open time-of-day interval repeated on each complete day, such as `[08:00, 23:00)`.
+- **Effective operational day:** The daily active interval for one calendar date.
+- **Candidate micro-window:** A positive integer number of base-resolution intervals used for sampling within each active window.
+- **Macro-horizon:** A number of calendar dates whose daily active intervals are included in one evaluation.
+- **Day reset policy:** Every daily active interval starts a new micro-window partition at its own active-window start. No micro-window may carry into another day or span inactive time.
+- **Complete day:** A calendar date for which the full approved active window is covered by the source data and can be evaluated.
+
+If an active window crosses midnight, its day assignment and circular behavior must be defined explicitly. The preferred initial implementation may reject circular active windows rather than interpret them ambiguously.
 
 ## Temporal Subset Extraction
 
 ### Inputs
 
-The temporal extraction component must accept:
+The active-window screening API must accept an event dataset or timestamp-indexed count series, the datetime column, the base resolution, and screening configuration. For a count series, it must also accept the count-column name.
 
-- an event dataset or timestamp-indexed count series;
-- the name of the datetime column;
-- a `start_date` (optional when `horizon_window` is `None`);
-- a `horizon_window` (a positive duration, or `None` for full-range evaluation);
-- the base resolution used to construct regular counts; and
-- an explicit boundary policy for incomplete horizons.
+The micro-window selection and export APIs must accept the same data inputs plus:
 
-For count series, a count-column name must also be provided.
+- the user-approved daily `active_window`;
+- a first date or start policy;
+- a `horizon_window` expressed in whole calendar days, or `None` for all available complete days;
+- the base resolution; and
+- an explicit boundary policy for incomplete first and last days.
+
+The active window must be validated before extraction. It must align with the configured base-resolution grid and have a positive duration. Ambiguous circular windows are invalid unless circular-window support is explicitly configured.
 
 ### Validation and Ordering
 
@@ -101,91 +104,98 @@ All records must be sorted in ascending chronological order before extraction. D
 
 ### Evaluation Interval
 
-For a supplied `start_date` and `horizon_window`, the end of the evaluation interval is:
+For an approved active window `[start_time, end_time)`, extraction creates one interval for each included calendar date:
 
 \[
-\text{end\_date} = \text{start\_date} + \text{horizon\_window}
+[d + \text{start\_time}, d + \text{end\_time})
 \]
 
-Extraction must use the half-open interval:
+A record exactly at the active-window start is included. A record exactly at the end is excluded.
 
-\[
-[\text{start\_date}, \text{end\_date})
-\]
-
-A record at `start_date` is included, and a record at `end_date` is excluded.
-
-### Full-Range Mode (`horizon_window = None`)
-
-When `horizon_window` is `None`, the component evaluates the entire dataset range:
-
-- If `start_date` is omitted, `start_date` defaults to the earliest timestamp in the validated dataset (aligned to the base-resolution grid as configured).
-- `end_date` is derived automatically to form a complete right-open interval \([\text{start\_date}, \text{end\_date})\) covering the final observation at the configured base resolution.
-- The resulting bounds must be reported explicitly in the evaluation metadata, and the horizon must be marked complete (`is_complete = True`).
+A bounded macro-horizon contains a specified number of consecutive calendar dates. `horizon_window = None` means all complete dates for which the full active window is covered. The active intervals remain separate. They must not be concatenated across the inactive overnight gap in a way that permits a micro-window to span dates.
 
 ### Boundary Completeness
 
-When `horizon_window` is specified, an incomplete horizon must never be silently evaluated. If `start_date` precedes the earliest available timestamp, or `end_date` extends beyond the latest covered timestamp, the component must either:
+An incomplete first or last active interval must never be silently evaluated. The default policy is to exclude incomplete boundary dates and report them. An error policy must instead raise a clear boundary error. A truncation policy must report exactly which dates or active-interval portions were omitted.
 
-1. raise a clear boundary error; or
-2. truncate the interval and return explicit truncation metadata.
-
-The preferred and default policy is to raise an error. Any truncation policy must report:
-
-- requested start and end;
-- actual start and end;
-- whether the horizon is complete;
-- the omitted or truncated prefix; and
-- the omitted or truncated suffix.
+Every included date must provide a complete active interval at the configured base resolution. The report must include requested and actual date bounds, included complete-day count, omitted boundary bounds, and any incomplete base interval.
 
 ### Base-Resolution Aggregation
 
-After extraction, events must be aggregated into a complete, regular count series at the configured base resolution. Intervals with no observed events must be represented as zero counts; zero intervals must not be inferred only from timestamps that happen to appear in the input.
+The screening API must aggregate events into a complete base-resolution grid for complete calendar days, including explicit zero slots. This full daily profile is needed to detect inactive periods and estimate the proposed active window.
 
-The resulting series must preserve chronological order and contain no negative, missing, or non-finite counts. Metadata should report the base resolution, number of events, number of base intervals, and any remainder that could not form a complete interval.
+After the user supplies an active window, the micro-window API must extract only the approved slots from each complete day. Zero-count slots inside the active window remain explicit observations. Micro-windows must start at the active-window boundary on every date under the day reset policy.
 
-## Data Suitability Requirement
+All resulting counts must be chronological and contain no negative, missing, or non-finite values. Metadata must report the base resolution, event count inside the active window, event count outside it, and the number of active slots per day.
 
-Before fitting or evaluating any Fano-factor statistic (in either two-stage or single-stage full-range mode), the software must screen the extracted range for sparsity and zero inflation. Two configurable parameters define the screening criteria:
+## Active-Window Screening and Data Suitability
 
-- `min_event_rate`: the minimum mean event count per base-resolution interval, with a default value of 5.0;
-- `max_zero_window_proportion`: the maximum allowed proportion of zero-count base-resolution intervals, with a default value of 0.1, or 10%.
+The first public API must screen the full daily count profile before any Fano analysis. Its purpose is to determine whether non-zero activity is concentrated in a recurring contiguous part of the day.
 
-The sequence of checks must be:
+The screening sequence is:
 
-1. Construct the complete base-resolution count series for the evaluation range.
-2. Compute the observed event rate as the mean count.
-3. Compute the zero-window proportion.
-4. Compare the observed event rate against `min_event_rate`.
-5. Compare the zero-window proportion against `max_zero_window_proportion`.
-6. Stop immediately if either condition fails.
+1. Build complete, base-resolution counts for each complete calendar day, including zero slots.
+2. Group slots by time of day.
+3. For every time-of-day slot, calculate the non-zero day proportion and mean event count.
+4. Mark a slot as active only when its configured activity criteria pass.
+5. Find contiguous runs of active slots. Configured short gaps may be retained inside a run, but the run must remain one contiguous interval.
+6. Apply minimum complete-day, activity, and active-window-duration requirements.
+7. If one qualifying run remains, return it as the proposed active window. If several qualify, apply an explicit deterministic rule and report all candidates in the audit.
+8. If no stable active interval qualifies, or if the proposed interval remains dominated by zeros, raise a domain-specific error recommending investigation of hurdle or zero-inflated models.
 
-This screen must occur before any variance, Fano-factor, or candidate-window calculation because these diagnostics are not informative when the series is structurally sparse or dominated by zeros.
+The active-window configuration must expose, at minimum:
 
-Failure diagnostics must identify the horizon (or indicate full-range mode), the failed criterion, the observed value, and the configured threshold. The diagnostic must explain that the data are too sparse or contain too many zeros for the current non-hurdle Poisson workflow and should recommend a hurdle or zero-inflated model (or, if full-range mode failed due to sparse sub-periods, evaluating bounded local macro-horizons).
+- the minimum proportion of complete days on which a slot must be non-zero;
+- the minimum mean event count for an active slot;
+- the maximum number of consecutive inactive slots allowed within an active run;
+- the minimum complete-day count;
+- the minimum active-window duration; and
+- the tie-break rule for multiple candidate runs.
 
-The suitability output should include the observed event rate, zero-window proportion, and an explicit suitability status.
+The active-window result must contain:
+
+- proposed `active_window` as a half-open time-of-day interval;
+- complete-day count and analyzed date bounds;
+- slot-level non-zero proportions, mean counts, and activity decisions;
+- all candidate contiguous runs and the selected-run audit;
+- event count and proportion inside the proposed active window;
+- event count and proportion outside the proposed active window;
+- zero-slot proportion inside and outside the active window;
+- first and last observed timestamps outside the active window;
+- excluded-activity totals by time-of-day slot and by date; and
+- exact screening configuration and reason for selection or rejection.
+
+Outside activity is evidence for the user. The active-window API must not hide it, and a successful result must not silently discard it. The user decides whether to approve the proposed window despite that excluded activity. The micro-window API must require the approved window as an explicit argument.
+
+Before Fano analysis, the micro-window API must rerun the standard suitability checks inside the approved active intervals. Use `min_event_rate = 5.0` and `max_zero_window_proportion = 0.1` as existing defaults. It must stop if either condition fails and direct the user toward hurdle or zero-inflated modeling. It must also report the two values for the full daily profile so the localized result can be compared with the unlocalized data.
 
 ## Minimum Window Coverage Requirement
 
-Candidate window widths must be evaluated independently before Fano-factor analysis. For a count series containing \(n\) base-resolution observations and a candidate width \(w\), the number of complete, non-overlapping windows is:
+Candidate widths must be evaluated independently before Fano analysis. For each complete day, let `m` be the number of base-resolution slots inside the approved active window. For candidate width `w`, the day produces:
 
 \[
-k = \left\lfloor \frac{n}{w} \right\rfloor
+k_d = \left\lfloor \frac{m}{w} \right\rfloor
+\]
+
+complete micro-windows. The partition starts at that day's active-window boundary. A candidate across a macro-horizon of `D` complete days therefore has:
+
+\[
+k = \sum_{d=1}^{D} k_d
 \]
 
 A candidate is retained only when:
 
-- \(w\) is a positive integer; and
-- \(k \geq \text{min\_windows}\).
+- `w` is a positive integer;
+- `k` is at least the configurable `min_windows`, whose default remains 30; and
+- the selected boundary policy handles any remainder within each day consistently.
 
-The default for `min_windows` is 30 and must be configurable.
+The default is to reject a width if it does not divide the active-window duration evenly. If an explicit partial-window policy is used, the final partial window must have its actual boundaries and duration in the report and must not be included in Fano statistics.
 
-The implementation must report both accepted and rejected candidates. Non-positive widths are invalid input and must be reported explicitly rather than silently discarded. If no candidate meets the coverage requirement, the analysis must raise an informative error stating that the requested windows are too long for the available horizon or dataset range.
+The day reset policy is mandatory. A window may not continue from the end of one active interval into the next day's active interval. The implementation must report both accepted and rejected candidates. Non-positive widths are invalid input.
 
-Incomplete windows at the end of the evaluation range must not be included in the Fano calculation.
+If no candidate meets coverage, the API must raise an informative error. It should report the active-window duration, number of complete days, and requested candidate widths.
 
-## Horizon-Scoped and Full-Range Fano Factor Evaluation
+## Active-Window Fano Factor Evaluation
 
 Each retained candidate window must be processed through the following steps:
 
@@ -218,64 +228,47 @@ A candidate with a zero mean cannot support a Fano-factor calculation and must p
 
 If no candidate window is accepted, the evaluation is still valid. It should report that no Poisson-compatible window was found rather than treating that outcome as an input error.
 
-## Single-Stage Full-Range Homogeneous Poisson Analysis
+## Full-Available-Range Micro-Window Analysis
 
-In addition to the two-stage macro-horizon workflow, the package must support single-stage evaluation over the entire dataset range (`horizon_window = None`).
+The package must support micro-window evaluation over all available complete dates by using `horizon_window = None`. This is a full-available-range analysis over repeated daily active intervals, not an analysis of inactive overnight time as one continuous series.
 
-### Purpose and Statistical Interpretation
+The pipeline must:
 
-In single-stage mode, candidate window widths are tested directly against the full dataset. A window width \(w\) accepted under the Fano criterion models the arrival process as **piecewise-homogeneous**:
+1. require the user-approved `active_window`;
+2. partition the active interval separately on every complete date;
+3. apply suitability and coverage checks across the resulting micro-window observations;
+4. evaluate all retained candidate widths with the Fano criterion;
+5. return all accepted candidates; and
+6. optionally provide a deterministic ranking helper, such as lowest `abs(F - 1)`, then narrowest confidence band, then a configured width preference.
 
-- Within each window of width \(w\), arrivals follow a homogeneous Poisson process with a constant window-level arrival intensity.
-- Across consecutive windows ordered chronologically, the observed arrival intensity \(\lambda_i = N_i / \Delta t\) shows how the arrival rate varies over time.
+A Fano-accepted width supports the narrower interpretation that counts at that sampling scale are compatible with homogeneous-Poisson equidispersion inside the approved active periods. It does not prove a homogeneous point process across the entire dataset. If overdispersion prevents acceptance, diagnostics may recommend bounded macro-horizons to limit regime mixing.
 
-### Full-Range Execution and Window Selection
-
-1. Invoke the stateless evaluation pipeline with `horizon_window = None` over the full dataset range.
-2. Apply the standard suitability checks (`min_event_rate`, `max_zero_window_proportion`) and coverage checks (\(k \ge \text{min\_windows}\)) across the entire series.
-3. Evaluate all valid candidate window widths using the sample Fano factor and chi-square bounds.
-4. **Candidate Ranking (Optional Stateless Helper):** When multiple candidate windows are accepted over the full range, provide a deterministic helper to rank accepted windows (e.g., by lowest dispersion deviation \(|F - 1|\), then narrowest confidence-band width `fano_upper - fano_lower`, with configurable preference for shorter or longer windows) while still returning all accepted candidates in the structured result.
-5. **Non-Stationarity Diagnostic:** If no candidate window is accepted in single-stage mode due to overdispersion (\(F > F_{\text{upper}}\)), the diagnostic metadata should note that global non-stationarity across the full dataset may have inflated sample variance and recommend running the two-stage macro-horizon workflow.
-
-### Chronological Arrival Intensity Series and Plotting
-
-Once a homogeneous Poisson window width is selected in single-stage mode, the system must support constructing and visualizing the time-ordered arrival intensity series:
-
-- **Time-Ordered Intensity Construction:** Partition the evaluation range into sequential, non-overlapping windows of width \(w\) in ascending chronological order and compute each window's start timestamp (`window_start`) and arrival intensity (`arrival_intensity` = count divided by window duration).
-- **Intensity Variation Plot:** Provide a plotting utility that accepts the chronological intensity series (or TSEDA export) and plots `window_start` on the horizontal axis against `arrival_intensity` on the vertical axis. This visualization illustrates how the within-window homogeneous arrival intensity changes over time across the full dataset.
+The time-ordered intensity series must contain real daily active-window timestamps. It must show a break between dates and must never fill inactive overnight gaps with synthetic zeros. Plotting utilities may display the missing inactive periods as gaps rather than connecting across them.
 
 ## Structured Evaluation Output
 
-Both horizon-scoped and full-range evaluations must return a structured result containing:
+Active-window screening must return the audit fields listed in the preceding screening requirement. It may return them with a proposed window, or attach them to the hurdle-model recommendation error.
 
-- evaluation mode (`horizon_scoped` or `full_range`);
-- requested and actual `start_date`;
-- requested and actual `end_date`;
-- `horizon_window` (duration or `None`);
-- base resolution;
-- boundary-completeness and truncation metadata;
-- number of events and base-resolution intervals;
-- observed event rate;
-- zero-window proportion;
+Micro-window evaluation must return:
+
+- `evaluation_mode` (`horizon_scoped` or `full_available_range`);
+- the user-approved `active_window`;
+- requested and actual date bounds;
+- `horizon_window` in calendar days, or `None`;
+- base resolution and active slots per day;
+- day-boundary, completeness, and omission metadata;
+- complete-day count and active base-interval count;
+- event-rate and zero-slot proportion for the full day and for the active window;
 - suitability status and diagnostics;
 - candidate micro-window inputs;
 - valid and rejected candidates;
-- accepted micro-windows; and
+- accepted micro-windows;
+- day reset policy and partial-window policy; and
 - whether at least one Poisson-compatible micro-window was found.
 
-Each candidate result must include:
+Each candidate result must include `window_size`, total complete windows, complete windows per day, mean count, sample variance, Fano factor, confidence bounds, confidence-band width, actual time labels, and acceptance status.
 
-- `window_size`;
-- number of complete micro-windows;
-- mean count;
-- sample variance;
-- `fano_factor`;
-- `fano_lower`;
-- `fano_upper`;
-- confidence-band width; and
-- acceptance status.
-
-Serialized timestamps should use ISO-8601 formatting.
+Serialized timestamps and date-time boundaries must use ISO-8601 formatting. Time-of-day labels must be paired with explicit half-open boundaries, such as `08:00-10:00` for `[08:00, 10:00)`.
 
 ## Two-Stage Horizon Hyperparameter Tuning
 
@@ -285,9 +278,10 @@ For two-stage analysis, the duration of `horizon_window`, denoted by \(H\), affe
 
 The tuning component must accept:
 
-- a list of candidate horizon lengths, for example 14, 21, 30, 45, 60, and 90 days;
+- the user-approved daily `active_window`;
+- a list of candidate horizon lengths measured in whole calendar days, such as 14, 21, 30, 45, 60, and 90 days;
 - candidate micro-window widths;
-- a positive `step_size`, such as one day;
+- a positive `step_size` measured in whole calendar days;
 - the suitability and Fano configuration; and
 - a boundary policy.
 
@@ -450,109 +444,96 @@ These plots are interpretive aids. They must not select or relabel an optimal ho
 
 ## Daily Window Table Requirement
 
-A separate reporting function is required to build a tabular export from the underlying timestamp data.
+A reporting function must export counts only within the user-approved daily active window and use the selected micro-window width.
 
 The function must:
 
-1. identify the first and last timestamp in the dataset;
-2. determine the first and last complete calendar days;
-3. omit incomplete leading and trailing days;
-4. split every complete day into evenly spaced sub-day windows;
-5. aggregate event counts into one column per sub-day window;
-6. use the date as the first column and names such as `window_00`, `window_01`, and so on for count columns;
-7. represent intervals with no events as zero; and
-8. write the resulting data as a CSV.
+1. identify complete dates for which the entire active window is covered;
+2. report and omit incomplete boundary dates according to the boundary policy;
+3. reset the partition at the active-window start on every date;
+4. aggregate event counts into complete, non-overlapping micro-windows;
+5. use `date` as the first column;
+6. label every count column with its time-of-day period, such as `08:00-10:00`, instead of `window_00`;
+7. represent zero-count windows inside the active period explicitly as zero; and
+8. never export inactive-period intervals as daily active-window columns.
 
-The configured window width must divide a complete day evenly unless an explicit remainder policy is supplied. The default behavior should be to reject widths that leave a partial day segment.
+Labels must be derived from the active-window start, selected micro-window width, and day reset policy. Each column label must have exact half-open boundaries in metadata. A partial final window, when allowed by an explicit policy, must use its real shorter label, such as `22:00-23:00`, and must be flagged as partial. The default is to reject widths that do not divide the active window evenly.
 
 The returned metadata must identify:
 
-- the output file;
-- first and last complete days;
-- omitted leading and trailing bounds;
-- configured window size;
-- output columns; and
+- active-window boundaries;
+- selected micro-window size and units;
+- a structured list of micro-window boundaries and column labels;
+- first and last complete dates;
+- omitted boundary dates or portions;
+- outside-window event counts and proportions;
+- output columns, partial-window policy, and output path; and
 - number of exported rows.
 
-This table is intended for day-by-day operational reporting and planning after a defensible window width has been selected.
+This export represents one row per operational day. The approved active interval is treated as the day for sampling purposes.
 
 ## TSEDA Export and Intensity Trajectory Requirement
 
-A second export function must produce a compact, TSEDA-style two-column intensity series using the same full-day bounds as the daily table export (or the explicit evaluation bounds when exporting directly from a single-stage full-range evaluation).
+A second export must produce a two-column TSEDA-style intensity series using the same approved active window and selected micro-window width as the daily table. The sampling period is the selected micro-window, and each daily operational period is the active window.
 
 The CSV must contain:
 
-- `window_start`: the beginning timestamp of the window, ordered chronologically;
-- `arrival_intensity`: the count within the window divided by the window duration.
+- `window_midpoint`, the midpoint timestamp of the active-period micro-window; and
+- `arrival_intensity`, the count divided by the actual window duration in the configured rate unit.
 
-For a window width of 2 hours, the sampling period must be reported as `2 hours` and the intensity unit as `arrivals per hour`.
-
-The returned metadata must include:
-
-- sampling period;
-- intensity unit;
-- first and last complete days (or evaluation bounds);
-- omitted leading and trailing bounds;
-- output file; and
-- number of exported rows.
-
-The daily table and TSEDA exports must be functionally consistent for the same input dataset, window width, and full-day bounds.
-
-### Selected Window TSEDA Series for Both Evaluation Modes
-
-Both analytical modes must be able to persist the complete intensity trajectory
-for one selected window width:
-
-- single-stage mode exports the selected width over the full dataset by
-  passing `horizon_window = None`;
-- two-stage mode exports the selected width within one selected macro-horizon
-  by passing its `start_date` and `horizon_window`.
+For a selected 2-hour micro-window, the metadata must report `sampling period = 2 hours` and `intensity unit = arrivals per hour`.
 
 The export must:
 
-1. accept the selected positive-integer `window_size` in base-resolution
-   units;
-2. use the same complete evaluation bounds and non-overlapping aggregation as
-the applicable selected evaluation mode;
-3. calculate `arrival_intensity` as the count divided by the selected window
-   duration in the configured rate unit;
-4. associate each intensity with the temporal midpoint of its originating
-   window, rather than its boundary start;
-5. write a chronological two-column CSV containing `window_midpoint` and
-   `arrival_intensity`;
-6. return the output path, timestamp-coordinate convention, selected
-   `window_size`, sampling period, intensity unit, evaluation bounds, omitted
-   incomplete base intervals, and exported row count; and
-7. allow the same midpoint-labelled series to be plotted as a time trajectory.
+1. reset at the active-window boundary for every complete date;
+2. preserve ascending chronological order;
+3. place no samples in inactive hours;
+4. avoid synthesizing, shifting, or carrying windows across dates;
+5. use the selected micro-window width in base-resolution units;
+6. retain zero-count samples inside the active window;
+7. report any partial or discarded trailing interval; and
+8. expose actual start, end, and midpoint for every exported sample in the structured metadata or companion representation.
 
-The TSEDA midpoint export must discard only incomplete trailing windows and
-report that remainder explicitly. It must not silently shift, overlap, or
-fabricate windows.
+Returned metadata must include the output path, active-window bounds, sampling period, intensity unit, selected width, complete date bounds, omitted boundary dates, outside-window event summary, day reset policy, partial-window policy, timestamp-coordinate convention, and exported row count.
+
+The daily table and TSEDA export must be functionally consistent for the same inputs. A value in a daily-table period column must correspond to the count represented by the matching TSEDA intensity sample.
+
+Both exports must support `start_date` and `horizon_window` in whole calendar days. When a macro-horizon is supplied, the output must contain only that sequence of complete active days. The TSEDA long table is a contiguous chronological file: after the final micro-window of one active period, the next row is the first micro-window of the next date's active period. Inactive overnight time is not written, but this day-to-day rollover is assumed. Export metadata must report the macro bounds and `rollover_policy = next_row_starts_at_next_day_active_window`.
 
 ### Arrival Intensity Trajectory Visualization
 
-To support single-stage full-range analysis, a plotting function must accept the time-ordered TSEDA intensity series (`window_start`, `arrival_intensity`) and generate a time-series chart showing `arrival_intensity` across sequential windows (`window_start` in chronological order). This plot demonstrates how the within-window homogeneous arrival intensity evolves over the full observation period.
+A plotting function must accept the TSEDA midpoint series and plot active-window samples in chronological order. The plot must not visually connect a late sample on one date to an early sample on the next date. Inactive overnight periods must be represented as discontinuities or omitted ranges.
 
 ## Processing Logic
 
-The end-to-end evaluation must execute in the following order:
+Active-window screening must execute first:
 
-1. Validate and sort the input data.
-2. Define the half-open evaluation interval—either from `start_date` and `horizon_window` (two-stage mode) or across the full dataset bounds when `horizon_window = None` (single-stage mode).
-3. Enforce boundary completeness or emit explicit truncation metadata.
-4. Extract the requested evaluation range.
-5. Aggregate the records into complete base-resolution counts.
-6. Screen the range for event-rate and zero-inflation suitability.
-7. Filter candidate windows by minimum coverage.
-8. Aggregate counts for each retained candidate window.
-9. Compute Fano statistics and chi-square confidence bounds.
-10. Return accepted windows, rejected candidates, and all diagnostic metadata.
+1. Validate, normalize, and sort the source timestamps.
+2. Find complete calendar-day profiles at the configured base resolution.
+3. Add explicit zero-count slots.
+4. Calculate time-of-day activity and identify contiguous candidate runs.
+5. Return one proposed active window with an audit, or raise the hurdle-model recommendation error.
+6. Report events inside and outside the proposed interval.
 
-For two-stage analysis, the horizon-tuning component coordinates repeated executions of this workflow without introducing state into the core selector. For single-stage analysis, the selected window width can be passed directly to the midpoint-based TSEDA intensity export and chronological intensity plotting utilities.
+After the user reviews and supplies an active window, micro-window selection must execute as follows:
+
+1. Validate the active-window boundaries and the user's configuration.
+2. Extract complete daily active intervals.
+3. Aggregate counts inside each interval at the base resolution.
+4. Screen event rate and zero-slot proportion inside the approved active window.
+5. Partition each day independently under the day reset policy.
+6. Filter candidate micro-window widths by coverage and remainder policy.
+7. Compute Fano statistics and confidence bands.
+8. Return accepted and rejected windows and all diagnostic metadata.
+9. Export daily counts, TSEDA intensity samples, or plots only from the approved active window and selected micro-window.
+
+Horizon tuning coordinates repeated calls to the micro-window evaluator. It must not change the approved active window and must not bypass suitability checks.
 
 ## Configuration
 
-The primary analysis configuration must expose the current Fano-selection defaults:
+Active-window screening configuration must be separate from Fano-selection configuration. It must include the configurable thresholds described in the screening section, including slot activity, complete-day count, allowed internal gap, minimum duration, and candidate tie-break behavior.
+
+Micro-window configuration must expose the existing Fano-selection defaults:
 
 ```python
 @dataclass(frozen=True)
@@ -563,52 +544,53 @@ class WindowSelectionConfig:
     confidence_level: float = 0.90
 ```
 
-`horizon_window`, the base resolution, the step size, and the boundary policy are temporal evaluation parameters and may be supplied separately.
+The active window, base resolution, macro-horizon length, step size, day reset policy, and partial-window policy must be explicit temporal inputs. Horizon lengths and step sizes are whole calendar days. The day reset policy is required and must not be disabled so that a window can cross an inactive overnight gap.
 
 Configuration validation must reject:
 
-- a non-positive `min_event_rate`;
-- a zero proportion outside the interval from 0 to 1;
-- a non-positive `min_windows`;
+- proportions outside `[0, 1]`;
+- a non-positive event-rate, complete-day, duration, or coverage threshold;
+- an active-window duration that is zero, too short, or unaligned to the base resolution;
+- a negative allowed inactivity gap;
+- a non-positive micro-window width or `min_windows`;
 - a confidence level outside the open interval from 0 to 1;
-- a non-positive horizon duration (when `horizon_window` is not `None`) or non-positive step size; and
-- unsupported or ambiguous temporal resolutions.
+- a non-positive or fractional-day macro-horizon or step size; and
+- unsupported, ambiguous, or circular active-window definitions.
 
 ## Error Handling
 
-The package should use explicit domain-specific errors for invalid or unusable inputs. At minimum, the design should distinguish:
+The package must use explicit domain-specific errors. At minimum, it must distinguish:
 
 - timestamp parsing and validation errors;
-- horizon boundary errors;
-- data suitability errors;
-- candidate-window coverage errors;
+- active-window screening and hurdle-model recommendation errors;
+- invalid or ambiguous active-window errors;
+- incomplete active-interval boundary errors;
+- data suitability errors inside the approved active window;
+- candidate-window coverage and divisibility errors;
+- macro-horizon boundary errors;
 - empty or zero-duration input errors; and
 - invalid frequency or temporal-resolution errors.
 
-Errors must identify the affected input or horizon and should include observed and required values where applicable. Invalid input must not silently fall back to a different configuration.
+A hurdle-model recommendation error must include the screening audit and the observed evidence that prevented active-window acceptance. Other errors must identify the affected input, date, or horizon and include observed and required values. Invalid input must not silently select another active window, change the user's window, or fall back to a different configuration.
 
 ## Expected Contribution
 
-The project will provide a practical, statistically grounded method for selecting observation windows in count processes across both locally stationary and piecewise-homogeneous regimes. Separating macro-horizon stationarity tuning from micro-window dispersion testing prevents long-term drift from being conflated with short-term variability, while single-stage full-range evaluation enables direct identification of homogeneous Poisson windows and visualization of how arrival intensity varies over time.
+The project provides a practical method for distinguishing a recurring operational period from inactive time and then selecting a useful sampling scale within that period. It separates three decisions: active-window discovery, macro-horizon stability, and micro-window compatibility.
 
-This design delivers a reproducible procedure for converting raw event timestamps into:
-
-- locally evaluated and full-range Poisson diagnostics;
-- data-driven observation window recommendations;
-- evidence for selecting a stable macro-horizon in two-stage workflows;
-- time-ordered arrival-intensity trajectories in single-stage workflows; and
-- planning-ready count and arrival-intensity datasets.
+This approach converts raw timestamps into an auditable proposal for the daily active period, a user-reviewed active window, Poisson-like sampling diagnostics, daily count tables, and TSEDA intensity trajectories.
 
 ## Expected Outcomes
 
-- A reproducible procedure supporting both two-stage horizon-scoped and single-stage full-range time-window selection.
-- A clear distinction between macro-horizon stationarity, micro-window aggregation, and full-range piecewise-homogeneous windows.
-- Explicit handling of incomplete temporal boundaries.
-- A data-driven criterion based on sample dispersion rather than arbitrary calendar choices.
-- Reproducible comparison of candidate horizon lengths in two-stage mode.
-- Consistent daily-count, TSEDA intensity exports, and chronological arrival-intensity plots.
-- Test coverage for boundary validation, suitability failures, insufficient coverage, confidence calculations, two-stage horizon tuning, single-stage full-range evaluation, and export/plotting consistency.
+- A first-stage API that returns an auditable active window or recommends hurdle or zero-inflated modeling.
+- Explicit counts and proportions for activity outside the proposed active window.
+- A second-stage API that requires a user-approved active window and does not alter it automatically.
+- Micro-windows that reset at the start of each daily active interval.
+- Macro-horizon tuning measured in calendar days while retaining daily active-period boundaries.
+- Daily exports with labels based on real micro-window periods.
+- TSEDA exports sampled at the selected micro-window width inside the active interval.
+- Explicit handling of incomplete boundary days, partial windows, and inactive gaps.
+- Tests for active-window detection and rejection, outside-window reporting, daily reset behavior, suitability, Fano calculations, horizon tuning, exports, and plotting consistency.
 
 ## Significance
 
-The proposed method is relevant to domains where demand is observed as event counts over time. It offers a principled way to move from raw arrivals to planning-ready models while respecting the scale-dependent nature of variability, local stationarity assumptions, and time-varying arrival intensities across operational windows.
+The method is relevant when demand is concentrated into predictable operating hours. It keeps inactive periods visible in the screening audit, prevents them from inflating zero statistics, and provides a reproducible path from daily activity detection to defensible micro-window sampling.

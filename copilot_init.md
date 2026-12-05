@@ -110,9 +110,10 @@ config = WindowSelectionConfig(min_windows=2)
 result = evaluate_horizon(
     "data/london-fire-brigade_timestamp_events.csv",
     [1, 2, 3],
+    active_window=("08:00", "20:00"),
     start_date="2024-01-02",
     horizon_window="7 days",
-    base_resolution="1d",
+    base_resolution="1h",
     boundary_policy="error",
     config=config,
 )
@@ -121,8 +122,9 @@ summaries = tune_horizon_windows(
     "data/london-fire-brigade_timestamp_events.csv",
     ["3 days", "7 days", "14 days", "21 days"],
     [1, 2, 3],
+    active_window=("08:00", "20:00"),
     step_size="1 day",
-    base_resolution="1d",
+    base_resolution="1h",
     config=config,
 )
 recommendation = recommend_optimal_horizon(
@@ -210,8 +212,9 @@ summaries = tune_horizon_windows(
     'data/london-fire-brigade_timestamp_events.csv',
     candidate_horizons=['3 days', '7 days', '14 days'],
     candidate_windows=[1, 2, 3],
+    active_window=('08:00', '20:00'),
     step_size='1 day',
-    base_resolution='1d',
+    base_resolution='1h',
     config=WindowSelectionConfig(min_windows=2),
 )
 recommendation = recommend_optimal_horizon(
@@ -223,12 +226,14 @@ print(recommendation['recommended_horizon'])
 summary = build_daily_window_table(
     data_file='data/london-fire-brigade_timestamp_events.csv',
     window_size_hours=2,
+    active_window=('08:00', '20:00'),
 )
 print(summary['first_full_day'], summary['last_full_day'])
 
 summary2 = teseda_export(
     data_file='data/london-fire-brigade_timestamp_events.csv',
     window_size_hours=2,
+    active_window=('08:00', '20:00'),
 )
 print(summary2['sampling_period'], summary2['intensity_unit'])
 PY

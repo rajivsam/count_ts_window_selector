@@ -43,10 +43,26 @@ results = select_time_window(counts, [2, 3, 5, 10, 15], config=config)
 print(results)
 ```
 
+## Active-window screening
+
+First screen the timestamp stream for a recurring active period. Review the
+reported outside activity before supplying the window to the next API:
+
+```python
+from count_ts_window_selector import select_active_window
+
+active = select_active_window(
+    "data/london-fire-brigade_timestamp_events.csv",
+    base_resolution="1h",
+)
+print(active["active_window"])
+print(active["outside_event_count"])
+```
+
 ## Horizon-scoped analysis
 
-Timestamp data can be evaluated inside a bounded macro-horizon before applying
-the micro-window Fano analysis:
+After reviewing the proposed active window, pass it explicitly to the
+micro-window evaluator:
 
 ```python
 from count_ts_window_selector import WindowSelectionConfig, evaluate_horizon
@@ -54,9 +70,10 @@ from count_ts_window_selector import WindowSelectionConfig, evaluate_horizon
 result = evaluate_horizon(
     "data/london-fire-brigade_timestamp_events.csv",
     [1, 2, 3],
+    active_window=("08:00", "20:00"),
     start_date="2024-01-02",
     horizon_window="7 days",
-    base_resolution="1d",
+    base_resolution="1h",
     boundary_policy="error",
     config=WindowSelectionConfig(min_windows=2),
 )
@@ -80,9 +97,10 @@ from count_ts_window_selector import (
 
 full_range = evaluate_horizon(
     "data/london-fire-brigade_timestamp_events.csv",
-    [1, 2, 3, 4, 5, 7],
+    [1, 2, 3, 4, 6],
+    active_window=("08:00", "20:00"),
     horizon_window=None,
-    base_resolution="1d",
+    base_resolution="1h",
     config=WindowSelectionConfig(min_event_rate=1.0, min_windows=2),
 )
 
@@ -91,15 +109,17 @@ if selected is not None:
     intensity = build_arrival_intensity_series(
         "data/london-fire-brigade_timestamp_events.csv",
         window_size=selected["window_size"],
-        base_resolution="1d",
+        active_window=("08:00", "20:00"),
+        base_resolution="1h",
     )
     plot_arrival_intensity(intensity)
     export = save_tseda_arrival_intensity_series(
         "data/london-fire-brigade_timestamp_events.csv",
         window_size=selected["window_size"],
+        active_window=("08:00", "20:00"),
         output_path="data/london_single_window_teseda.csv",
-        base_resolution="1d",
-        rate_unit="day",
+        base_resolution="1h",
+        rate_unit="hour",
     )
 ```
 
@@ -120,11 +140,12 @@ The same export supports two-stage output: supply the selected macro-horizon's
 two_stage_export = save_tseda_arrival_intensity_series(
     "data/london-fire-brigade_timestamp_events.csv",
     window_size=1,
+    active_window=("08:00", "20:00"),
     start_date="2024-01-02",
     horizon_window="7 days",
     output_path="data/london_two_stage_teseda.csv",
-    base_resolution="1d",
-    rate_unit="day",
+    base_resolution="1h",
+    rate_unit="hour",
 )
 ```
 
@@ -143,8 +164,9 @@ summaries = tune_horizon_windows(
     "data/london-fire-brigade_timestamp_events.csv",
     candidate_horizons=["7 days", "14 days", "21 days"],
     candidate_windows=[1, 2, 3],
+    active_window=("08:00", "20:00"),
     step_size="1 day",
-    base_resolution="1d",
+    base_resolution="1h",
     config=WindowSelectionConfig(min_windows=2),
 )
 ```
@@ -187,6 +209,9 @@ from count_ts_window_selector import build_daily_window_table
 summary = build_daily_window_table(
     data_file="data/london-fire-brigade_timestamp_events.csv",
     window_size_hours=2,
+    active_window=("08:00", "20:00"),
+    start_date="2024-01-02",
+    horizon_window="21 days",
 )
 print(summary["output_file"])
 print(summary["first_full_day"], summary["last_full_day"])
@@ -194,7 +219,7 @@ print(summary["omitted_prefix"])
 print(summary["omitted_suffix"])
 ```
 
-This writes a day-by-day table with one row per full calendar day and one column per selected window within the day. Partial leading or trailing days are omitted and reported in the metadata.
+This writes a day-by-day table with one row per complete operational day. Columns use actual active-period labels such as `08:00-10:00`. Partial leading or trailing dates are omitted and reported in the metadata.
 
 ## TSEDA-ready export
 
@@ -204,13 +229,16 @@ from count_ts_window_selector import teseda_export
 summary = teseda_export(
     data_file="data/london-fire-brigade_timestamp_events.csv",
     window_size_hours=2,
+    active_window=("08:00", "20:00"),
+    start_date="2024-01-02",
+    horizon_window="21 days",
 )
 print(summary["output_file"])
 print(summary["sampling_period"])  # 2 hours
 print(summary["intensity_unit"])  # arrivals per hour
 ```
 
-This writes a two-column series in the form `window_start,arrival_intensity`, where the intensity is the count in each window divided by the selected window width. The sampling period is equal to the chosen window width and the normalized intensity is reported in per-hour units when the window is measured in hours.
+This writes `window_midpoint,arrival_intensity`. The midpoint is the center of each active-period micro-window. With `start_date` and `horizon_window`, the file is limited to that macro-horizon. Rows form one chronological sequence: the row after the final active-period sample on one date is the first active-period sample on the next date. Inactive overnight periods are omitted and the rollover is recorded in metadata.
 
 ## CLI
 

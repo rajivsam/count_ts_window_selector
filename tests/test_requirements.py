@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 
 from count_ts_window_selector import (
+    ActiveWindowConfig,
+    ActiveWindowSelectionError,
     CandidateWindowError,
     DataSuitabilityError,
     HorizonBoundaryError,
@@ -20,6 +22,7 @@ from count_ts_window_selector import (
     recommend_optimal_horizon,
     rank_accepted_windows,
     save_tseda_arrival_intensity_series,
+    select_active_window,
     select_time_window,
     teseda_export,
     tune_horizon_windows,
@@ -54,6 +57,7 @@ def test_daily_window_table_uses_full_days_only_and_writes_csv(tmp_path: Path) -
     summary = build_daily_window_table(
         data_file=DATA_FILE,
         window_size_hours=2,
+        active_window=("08:00", "20:00"),
         output_path=tmp_path / "daily_window_table.csv",
     )
 
@@ -63,7 +67,7 @@ def test_daily_window_table_uses_full_days_only_and_writes_csv(tmp_path: Path) -
     assert summary["omitted_suffix"] is not None
     assert len(summary["rows"]) == 28
     assert Path(summary["output_file"]).exists()
-    assert summary["columns"][0] == "window_00"
+    assert summary["columns"][0] == "08:00-10:00"
     assert summary["rows"][0]["date"] == "2024-01-02"
 
 
@@ -71,6 +75,7 @@ def test_teseda_export_uses_two_columns_and_reports_sampling_period(tmp_path: Pa
     summary = teseda_export(
         data_file=DATA_FILE,
         window_size_hours=2,
+        active_window=("08:00", "20:00"),
         output_path=tmp_path / "teseda_export.csv",
     )
 
@@ -78,9 +83,43 @@ def test_teseda_export_uses_two_columns_and_reports_sampling_period(tmp_path: Pa
     assert summary["intensity_unit"] == "arrivals per hour"
     assert summary["first_full_day"] == "2024-01-02"
     assert summary["last_full_day"] == "2024-01-29"
-    assert summary["rows"][0]["window_start"].startswith("2024-01-02T00:00:00")
-    assert len(summary["rows"]) == 28 * 12
+    assert summary["rows"][0]["window_start"].startswith("2024-01-02T08:00:00")
+    assert summary["rows"][0]["window_midpoint"].startswith("2024-01-02T09:00:00")
+    assert len(summary["rows"]) == 28 * 6
     assert Path(summary["output_file"]).exists()
+
+
+def test_exports_selected_micro_window_and_macro_horizon_contiguously(tmp_path: Path) -> None:
+    output_path = tmp_path / "seven_day_active_period.csv"
+    summary = teseda_export(
+        DATA_FILE,
+        window_size_hours=1,
+        active_window=("08:00", "20:00"),
+        start_date="2024-01-02",
+        horizon_window="7 days",
+        output_path=output_path,
+    )
+
+    assert summary["first_full_day"] == "2024-01-02"
+    assert summary["last_full_day"] == "2024-01-08"
+    assert summary["number_of_exported_rows"] == 7 * 12
+    assert summary["rows"][11]["window_start"] == "2024-01-02T19:00:00"
+    assert summary["rows"][12]["window_start"] == "2024-01-03T08:00:00"
+    exported_rows = output_path.read_text().splitlines()
+    assert len(exported_rows) == 1 + 7 * 12
+
+    daily = build_daily_window_table(
+        DATA_FILE,
+        window_size_hours=1,
+        active_window=("08:00", "20:00"),
+        start_date="2024-01-02",
+        horizon_window="7 days",
+        output_path=tmp_path / "seven_day_daily_table.csv",
+    )
+    assert len(daily["rows"]) == 7
+    assert daily["horizon_window"] == "7 days"
+    assert daily["columns"][0] == "08:00-09:00"
+    assert daily["columns"][-1] == "19:00-20:00"
 
 
 def test_extract_horizon_builds_complete_half_open_hourly_grid() -> None:
@@ -134,6 +173,7 @@ def test_evaluate_horizon_returns_all_candidate_diagnostics() -> None:
     result = evaluate_horizon(
         timestamps,
         [1, 2, 8],
+        active_window=("00:00", "22:00"),
         start_date=start,
         horizon_window="3 days",
         config=config,
@@ -142,6 +182,8 @@ def test_evaluate_horizon_returns_all_candidate_diagnostics() -> None:
     assert result["suitability_status"] == "suitable"
     assert result["valid_candidate_windows"] == [1, 2]
     assert result["rejected_candidate_windows"][0]["window_size"] == 8
+    assert result["candidate_windows"][1]["time_period_labels"][0] == "00:00-02:00"
+    assert result["day_reset_policy"] == "reset_at_active_window_start"
     assert all(
         {
             "window_size",
@@ -168,21 +210,23 @@ def test_full_range_evaluation_reports_mode_and_deterministic_selection() -> Non
     ]
     result = evaluate_horizon(
         timestamps,
-        [1, 2],
+        [1],
+        active_window=("09:00", "10:00"),
         horizon_window=None,
-        base_resolution="1d",
+        base_resolution="1h",
         config=WindowSelectionConfig(
-            min_event_rate=1.0,
+            min_event_rate=5.0,
             min_windows=10,
             max_zero_window_proportion=0.1,
         ),
     )
 
-    assert result["evaluation_mode"] == "full_range"
+    assert result["evaluation_mode"] == "full_available_range"
     assert result["horizon_window"] is None
     assert result["is_complete"] is True
-    assert result["start_date"].endswith("T00:00:00")
-    assert result["requested_candidate_windows"] == [1, 2]
+    assert result["start_date"].endswith("T09:00:00")
+    assert result["requested_candidate_windows"] == [1]
+    assert result["active_slots_per_day"] == 1
     assert result["selected_window"] == result["ranked_accepted_windows"][0]
 
 
@@ -208,17 +252,19 @@ def test_full_range_intensity_series_uses_selected_window_rate() -> None:
     series = build_arrival_intensity_series(
         timestamps,
         window_size=2,
-        base_resolution="1d",
+        active_window=("08:00", "20:00"),
+        base_resolution="1h",
     )
 
-    assert series["evaluation_mode"] == "full_range"
+    assert series["evaluation_mode"] == "full_available_range"
     assert series["window_size"] == 2
     assert series["intensity_unit"] == "arrivals per hour"
-    assert series["remainder_base_intervals"] == 1
-    assert series["number_of_complete_windows"] == 2
-    assert series["rows"][0]["window_start"] == "2024-01-01T00:00:00"
-    assert series["rows"][0]["window_midpoint"] == "2024-01-02T00:00:00"
-    assert len(series["rows"]) == 2
+    assert series["remainder_base_intervals"] == 0
+    assert series["number_of_complete_windows"] == 24
+    assert series["rows"][0]["window_start"] == "2024-01-01T08:00:00"
+    assert series["rows"][0]["window_midpoint"] == "2024-01-01T09:00:00"
+    assert series["rows"][6]["window_start"] == "2024-01-02T08:00:00"
+    assert len(series["rows"]) == 24
 
 
 def test_save_tseda_selected_window_series_uses_midpoints(tmp_path: Path) -> None:
@@ -232,20 +278,21 @@ def test_save_tseda_selected_window_series_uses_midpoints(tmp_path: Path) -> Non
     summary = save_tseda_arrival_intensity_series(
         timestamps,
         window_size=2,
-        base_resolution="1d",
-        rate_unit="day",
+        active_window=("08:00", "20:00"),
+        base_resolution="1h",
+        rate_unit="hour",
         output_path=output_path,
     )
 
     assert summary["output_file"] == str(output_path)
     assert summary["timestamp_coordinate"] == "window_midpoint"
     assert summary["columns"] == ["window_midpoint", "arrival_intensity"]
-    assert summary["number_of_complete_windows"] == 2
-    assert summary["number_of_exported_rows"] == 2
-    assert summary["remainder_base_intervals"] == 1
+    assert summary["number_of_complete_windows"] == 24
+    assert summary["number_of_exported_rows"] == 24
+    assert summary["remainder_base_intervals"] == 0
     rows = output_path.read_text().splitlines()
     assert rows[0] == "window_midpoint,arrival_intensity"
-    assert rows[1].startswith("2024-01-02T00:00:00,")
+    assert rows[1].startswith("2024-01-01T09:00:00,")
 
 
 def test_save_tseda_selected_window_series_supports_two_stage_horizon(
@@ -256,30 +303,32 @@ def test_save_tseda_selected_window_series_supports_two_stage_horizon(
     summary = save_tseda_arrival_intensity_series(
         DATA_FILE,
         window_size=1,
+        active_window=("08:00", "20:00"),
         start_date="2024-01-02",
         horizon_window="7 days",
         output_path=output_path,
-        base_resolution="1d",
-        rate_unit="day",
+        base_resolution="1h",
+        rate_unit="hour",
     )
 
     assert summary["evaluation_mode"] == "horizon_scoped"
-    assert summary["start_date"] == "2024-01-02T00:00:00"
-    assert summary["end_date"] == "2024-01-09T00:00:00"
-    assert summary["number_of_exported_rows"] == 7
-    assert len(output_path.read_text().splitlines()) == 8
+    assert summary["start_date"] == "2024-01-02T08:00:00"
+    assert summary["end_date"] == "2024-01-08T20:00:00"
+    assert summary["number_of_exported_rows"] == 84
+    assert len(output_path.read_text().splitlines()) == 85
 
 
 def test_full_range_overdispersion_recommends_two_stage_analysis() -> None:
     start = datetime(2024, 1, 1)
     timestamps = [
-        start + timedelta(days=day)
+        start + timedelta(days=day, hours=8, minutes=minute)
         for day in range(20)
-        for _ in range((day % 5) * 20 + 10)
+        for minute in range((day % 5) * 20 + 10)
     ]
     result = evaluate_horizon(
         timestamps,
         [1],
+        active_window=("08:00", "10:00"),
         horizon_window=None,
         base_resolution="1h",
         config=WindowSelectionConfig(
@@ -301,6 +350,7 @@ def test_tuning_reports_conditional_acceptance_and_valid_coverage() -> None:
         for hour in range(72)
         for minute in (5, 20, 35, 50)
     ]
+    timestamps = [start, *timestamps]
     config = WindowSelectionConfig(
         min_event_rate=2.0,
         max_zero_window_proportion=0.1,
@@ -311,6 +361,7 @@ def test_tuning_reports_conditional_acceptance_and_valid_coverage() -> None:
         timestamps,
         candidate_horizons=["1 day", "2 days"],
         candidate_windows=[1, 2],
+        active_window=("00:00", "22:00"),
         step_size="1 day",
         config=config,
     )
@@ -338,6 +389,7 @@ def test_tuning_uses_null_acceptance_when_no_horizons_are_suitable() -> None:
         timestamps,
         candidate_horizons=["1 day"],
         candidate_windows=[1],
+        active_window=("00:00", "23:00"),
         step_size="1 day",
         config=config,
     )[0]
@@ -465,3 +517,79 @@ def test_horizon_recommendation_config_validation(
 ) -> None:
     with pytest.raises(ValueError, match=message):
         HorizonRecommendationConfig(**kwargs)  # type: ignore[arg-type]
+
+
+def test_active_window_screening_detects_london_operating_block() -> None:
+    result = select_active_window(DATA_FILE)
+
+    assert result["active_window"]["start"] == "08:00"
+    assert result["active_window"]["end"] == "20:00"
+    assert result["complete_day_count"] == 28
+    assert result["inside_event_count"] == 6038
+    assert result["outside_event_count"] == 0
+    assert len(result["slot_audit"]) == 24
+
+
+def test_active_window_rejection_recommends_hurdle_model_with_audit() -> None:
+    timestamps = [
+        datetime(2024, 1, day, hour=8, minute=30)
+        for day in range(1, 4)
+    ]
+    timestamps = [datetime(2024, 1, 1), *timestamps, datetime(2024, 1, 3, 23, 59, 59, 999999)]
+
+    with pytest.raises(ActiveWindowSelectionError, match="hurdle or zero-inflated") as caught:
+        select_active_window(
+            timestamps,
+            config=ActiveWindowConfig(min_active_window=timedelta(hours=2)),
+        )
+
+    assert caught.value.report["reason"] == "no_qualifying_contiguous_active_window"
+    assert caught.value.report["recommended_model"] == "hurdle or zero-inflated count model"
+    assert caught.value.report["slot_audit"]
+
+
+def test_active_window_screening_reports_events_outside_selected_block() -> None:
+    timestamps = [datetime(2024, 1, 1)]
+    for day in range(1, 4):
+        timestamps.extend(
+            [
+                datetime(2024, 1, day, 8, 15),
+                datetime(2024, 1, day, 9, 15),
+            ]
+        )
+    timestamps.extend(
+        [
+            datetime(2024, 1, 1, 6, 15),
+            datetime(2024, 1, 3, 23, 59, 59, 999999),
+        ]
+    )
+
+    result = select_active_window(timestamps)
+
+    assert result["active_window"] == {
+        "start": "08:00",
+        "end": "10:00",
+        "duration_seconds": 7200.0,
+        "half_open": True,
+    }
+    assert result["inside_event_count"] == 6
+    assert result["outside_event_count"] == 3
+    assert result["outside_event_proportion"] == pytest.approx(1 / 3)
+    assert result["outside_event_count_by_time_slot"]["06:00"] == 1
+
+
+def test_default_day_reset_rejects_width_that_overflows_active_window() -> None:
+    timestamps = [datetime(2024, 1, 1), datetime(2024, 1, 4)]
+    for day in range(1, 4):
+        for minute in range(0, 60, 10):
+            timestamps.append(datetime(2024, 1, day, 8, minute))
+            timestamps.append(datetime(2024, 1, day, 9, minute))
+            timestamps.append(datetime(2024, 1, day, 10, minute))
+
+    with pytest.raises(CandidateWindowError, match="daily divisibility"):
+        evaluate_horizon(
+            timestamps,
+            [2],
+            active_window=("08:00", "11:00"),
+            config=WindowSelectionConfig(min_event_rate=1, min_windows=1),
+        )
