@@ -4,15 +4,19 @@ A Python package for selecting Poisson-compatible observation windows in higher-
 
 ## Overview
 
-This package implements the workflow described in the project proposal:
+The primary workflow is rolling selection of a compatible `(H, W)` pair for each increment:
 
-1. Validate series density and zero inflation before any Fano analysis.
-2. Filter candidate window sizes to those that retain at least 30 non-overlapping windows.
-3. Aggregate counts over each candidate window.
-4. Compute the Fano factor and chi-square-based confidence interval around 1.
-5. Return only windows whose Fano factor remains inside the configured confidence band.
+1. Screen the timestamp stream and approve its recurring daily active period.
+2. Supply candidate macro horizons `H` and candidate micro-window widths `W`.
+3. For every candidate `(H, W)`, reset at the active-period start on each day and aggregate complete non-overlapping micro-windows.
+4. Compute pooled Fano diagnostics and accept a pair when the Fano factor lies inside its configured confidence interval.
+5. Select the narrowest accepted `W`, then apply the configured horizon preference.
+6. Build the increment's daily table from that selected pair.
+7. Advance by `roll_step` and re-estimate both `H` and `W` on the new data.
 
-The package intentionally targets higher-event-rate count series and explicitly rejects sparse, zero-heavy, or hurdle-style data before Fano-factor evaluation.
+A prior increment's selection is not carried forward. If no pair passes, that increment returns `no_reliable_pair` rather than forcing a window.
+
+The package intentionally targets higher-event-rate count series and rejects sparse, zero-heavy, or hurdle-style data before Fano-factor evaluation. See the executable [API overview notebook](notebooks/api_overview.ipynb) for a two-increment example on the six-month London dataset.
 
 ## Installation
 
@@ -22,7 +26,62 @@ With uv:
 uv sync
 ```
 
-## Usage
+## Primary API: Rolling H/W Selection
+
+```python
+from count_ts_window_selector import (
+    RollingWindowConfig,
+    WindowSelectionConfig,
+    roll_macro_window,
+    select_active_window,
+)
+
+data_file = "data/london-fire-brigade_timestamp_events.csv"
+active = select_active_window(data_file, base_resolution="1h")
+active_window = (
+    active["active_window"]["start"],
+    active["active_window"]["end"],
+)
+
+increments = roll_macro_window(
+    data_file,
+    candidate_windows=[1, 2, 3],
+    candidate_horizons=["3 days", "7 days", "14 days"],
+    active_window=active_window,
+    start_date="2024-01-07",
+    base_resolution="1h",
+    config=WindowSelectionConfig(min_windows=30),
+    rolling_config=RollingWindowConfig(
+        roll_step="1 day",
+        max_increments=2,
+        prefer_shorter_horizon=True,
+    ),
+)
+
+for increment in increments:
+    print(increment["requested_start_date"])
+    print(increment["macro_window"])
+    print(increment["recommended_window"])
+    print(increment["daily_table"])
+```
+
+The candidate horizons and candidate micro-windows are user-supplied. `roll_step` defaults to one calendar day and can be changed to another positive whole-day value. Each increment contains its candidate audit, selected block, `recommended_window`, and independent `daily_table`.
+
+Useful increment fields are:
+
+- `increment_index` and `requested_start_date`;
+- `candidate_audit` for every candidate `H`;
+- `candidate_pairs` for every Fano-compatible `(H, W)` pair;
+- `macro_window`, `macro_start_date`, and `macro_end_date`;
+- `recommended_window`;
+- `micro_recommendation` and `selected_block`; and
+- `daily_table`, with one row per operational day in that increment.
+
+A complete two-increment example is available in [notebooks/api_overview.ipynb](notebooks/api_overview.ipynb).
+
+## Count-Series API
+
+For an already aggregated count series, the lower-level interface remains available:
 
 ```python
 from count_ts_window_selector import WindowSelectionConfig, select_time_window
@@ -59,10 +118,11 @@ print(active["active_window"])
 print(active["outside_event_count"])
 ```
 
-## Horizon-scoped analysis
+## Lower-Level Horizon Evaluation
 
-After reviewing the proposed active window, pass it explicitly to the
-micro-window evaluator:
+For diagnostics on one explicitly supplied horizon, pass the approved active
+window to the lower-level evaluator. The primary rolling API should be used when
+after each increment you need both H and W to be re-estimated:
 
 ```python
 from count_ts_window_selector import WindowSelectionConfig, evaluate_horizon
@@ -86,7 +146,7 @@ print(result["accepted_windows"])
 
 Set `horizon_window=None` to inspect the complete aligned active-period range.
 The result's `selected_window` is a diagnostic ranking only. It is not the final
-micro-window recommendation for the macro-first workflow:
+recommendation for the rolling `(H, W)` workflow:
 
 ```python
 from count_ts_window_selector import (
@@ -124,9 +184,9 @@ if selected is not None:
 ```
 
 `selected_window` is ranked by dispersion deviation from 1, confidence-band
-width, and window length. It is diagnostic only. The final recommendation selects
-a macro duration and one concrete block first, then batches that block by day and
-ranks micro-widths using pooled Fano evidence from those daily batches.
+width, and window length. It is diagnostic only. The operational rolling API
+instead evaluates all supplied candidate H values at the current start and
+reselects the narrowest Fano-compatible W.
 
 The selected-window TSEDA CSV is saved with `window_midpoint` and
 `arrival_intensity` columns. The midpoint represents the temporal center of
@@ -154,8 +214,11 @@ Incomplete requested horizons raise `HorizonBoundaryError` by default. Complete
 base-resolution intervals are constructed explicitly, including zero-count
 intervals.
 
-Candidate horizon lengths can be compared by stepping through the available
-dataset:
+## Exploratory Global Horizon Tuning
+
+Candidate horizon lengths can also be compared by stepping through the available
+dataset. This is an exploratory dataset-level view; rolling pair selection does
+not carry its result into later increments:
 
 ```python
 from count_ts_window_selector import WindowSelectionConfig, tune_horizon_windows
@@ -204,40 +267,7 @@ print(horizon_recommendation["recommended_start_date"])
 print(micro_recommendation["recommended_window"])
 ```
 
-Macro recommendation selects a reliable duration and one concrete block of
-that duration. Micro recommendation partitions the block into daily active
-batches and pools their complete micro-window counts for one Fano test per
-candidate width. No observations from other blocks enter that pooled test. If
-either stage fails, its recommended value is `None`; no fallback selection is made.
-
-## Rolling H/W re-estimation
-
-At every start date, evaluate all candidate macro and micro windows. Select the
-narrowest Fano-compatible micro-window, then apply the configured horizon
-preference among the macro candidates supporting that width:
-
-```python
-from count_ts_window_selector import RollingWindowConfig, roll_macro_window
-
-increments = roll_macro_window(
-    "data/london-fire-brigade_timestamp_events.csv",
-    candidate_windows=[1, 2, 3],
-    candidate_horizons=["3 days", "7 days", "14 days"],
-    active_window=("08:00", "20:00"),
-    start_date="2024-01-07",
-    rolling_config=RollingWindowConfig(
-        roll_step="1 day",
-        max_increments=2,
-        prefer_shorter_horizon=True,
-    ),
-)
-```
-
-Each result contains its independently selected macro block, micro-window,
-pooled diagnostics, and `daily_table`. Neither H nor W is carried forward as an
-authoritative answer. Both are re-estimated from the new data after the configured
-roll step. Overlapping increment tables remain separate and are not treated as
-independent observations.
+The global recommendation helpers provide an exploratory dataset-level summary. The primary rolling API performs a fresh local pair search at every increment and does not reuse that global result as authority.
 
 ## Daily tabular export
 

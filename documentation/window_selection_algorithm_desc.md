@@ -5,36 +5,37 @@ header-includes:
     \usepackage{algpseudocode}
 ---
 
-# Nested selection of Poisson-compatible count windows
+# Rolling selection of Poisson-compatible count windows
 
 ## Objective
 
 Let an observed arrival-time stream be represented by an ordered sequence
 \(T=(t_1,\ldots,t_N)\), with \(t_1\leq\cdots\leq t_N\). The analysis is
-performed on a consecutive, bounded subsequence of this stream. The subsequence
-contains the complete set of observed arrivals between its reported endpoints;
-it is not formed by randomly selecting or thinning individual timestamps.
+performed on complete, bounded subsequences at successive start dates. Each
+subsequence is a consecutive interval and is not formed by thinning timestamps.
 
-The objective is to identify a nested pair of time scales for which a
-homogeneous Poisson assumption is statistically reasonable:
+The operational objective is to recompute a compatible pair
+\((H^*,W^*)\) at every rolling increment:
 
-1. a within-day aggregation window \(W\), such as two hours; and
-2. a day horizon \(H\), such as seven or fourteen days.
+1. \(H\) is a candidate macro horizon measured in complete calendar days; and
+2. \(W=q\Delta\) is a candidate micro-window used inside each day's approved active period.
 
-A selected pair \((W^*,H^*)\) has two linked interpretations. First, counts in
-consecutive windows of width \(W^*\) have dispersion consistent with a
-homogeneous Poisson model within an \(H^*\)-day block. Second, the choice of
-\(H^*\) is repeatable across successive blocks without introducing substantial
-loss of within-day Poisson compatibility. Thus the method seeks not merely a
-short interval that happens to pass a test, but a day horizon over which the
-within-day homogeneous Poisson description remains reasonable.
+Before pair selection, the package identifies or receives an approved recurring
+time-of-day active interval. Every day is reset at the active interval's start,
+so a micro-window never crosses into inactive overnight time.
 
-The implementation deterministically selects \(H^*\) and retains the complete
-set of accepted within-day candidates. A unique \(W^*\), needed for a single
-nested pair, must be selected by an additional prespecified rule that
-emphasizes repeatability of the same \(W\) across the evaluated blocks. Here,
-“Poisson-compatible” means that the stated dispersion diagnostic does not
-reject the null model; it is an evidential assessment rather than a proof.
+At each increment, the implementation evaluates every supplied candidate
+\((H,W)\) on the new data available from that increment's start. A pair is
+compatible when the pooled \(W\)-window counts within the concrete \(H\)-day
+block pass the suitability, coverage, and Fano-confidence criteria. The
+narrowest accepted \(W\) is selected first. If multiple macro horizons support
+that width, the configured shorter- or longer-horizon preference is applied.
+
+Neither the previous increment's \(H\) nor \(W\) is carried forward as an
+authoritative answer. The start advances by the configured `roll_step`, and the
+complete candidate grid is searched again. “Poisson-compatible” means failure
+to reject equidispersion under the configured diagnostic; it is not proof that
+the full point process is homogeneous Poisson.
 
 ## Notation
 
@@ -45,9 +46,9 @@ reject the null model; it is an evidential assessment rather than a proof.
 | \(W=q\Delta\) | Candidate within-day aggregation window |
 | \(\mathcal H\) | Set of candidate day horizons |
 | \(\mathcal W\) | Set of candidate within-day windows, expressed in units of \(\Delta\) |
-| \(H\in\mathcal H\) | Candidate day horizon |
-| \(s_H\) | Step size used to advance blocks of length \(H\) |
-| \(B_{H,r}=[b_{H,r},b_{H,r}+H)\) | \(r\)th half-open evaluation block for candidate \(H\) |
+| \(H\in\mathcal H\) | Candidate macro horizon in complete calendar days |
+| \(s_R\) | Configurable rolling advance between increments, default one day |
+| \(B_{H,r}=[b_r,b_r+H)\) | Concrete candidate \(H\)-day block beginning at rolling start \(r\) |
 | \(C^{(H,r)}_j\) | Arrival count in base interval \(j\) of block \(B_{H,r}\) |
 | \(N^{(H,r,W)}_i\) | Arrival count in the \(i\)th non-overlapping window of width \(W\) in \(B_{H,r}\) |
 | \(m_{H,r,W}\) | Number of complete windows of width \(W\) in \(B_{H,r}\) |
@@ -64,30 +65,39 @@ excluded.
 
 ## Data preparation
 
-For a requested block \(B=[t,t+H)\), arrivals are aggregated on the regular
-base-resolution grid
+The active window is a recurring half-open time-of-day interval
+\(A=[a_0,a_1)\), such as \([08:00,20:00)\). A full operational day is
+represented explicitly as \([00:00,24:00)\). Before pair selection, complete
+calendar days are required for the active-period profile and boundary
+metadata.
+
+For a candidate macro block beginning on date \(b\), let
 
 \[
-[t+j\Delta,t+(j+1)\Delta),\qquad j=0,\ldots,K_H-1,
+B_H=\{d=b,b+1,\ldots,b+H-1\}.
 \]
 
-where \(K_H=\lfloor H/\Delta\rfloor\). If \(H\) is not an exact multiple of
-\(\Delta\), the implementation places only the \(K_H\) complete intervals in
-the count series and reports the residual
-\(H-K_H\Delta\) as remainder metadata; it does not treat the residual as a
-complete base interval. The resulting counts are
+For each date \(d\in B_H\), construct the complete active-period grid beginning
+at \(a_0\). If the active period contains \(K_A\) base-resolution intervals,
+the counts are
 
 \[
-C_j=\sum_{\ell=1}^{N}
-\mathbf 1\!\left\{t+j\Delta\leq t_\ell<t+(j+1)\Delta\right\}.
+C_{d,j}=\sum_{\ell=1}^{N}
+\mathbf 1\!\left\{
+d+a_0+j\Delta\leq t_\ell<d+a_0+(j+1)\Delta
+\right\},
+\qquad j=0,\ldots,K_A-1.
 \]
 
-Every base interval is represented explicitly, including intervals for which
-\(C_j=0\). This is essential: conditioning on intervals in which at least one
-event occurred would alter the zero-count structure and bias the subsequent
-dispersion assessment. By default, a block is analyzed only when the source
-data cover the full requested interval \([t,t+H)\); any truncation policy must
-report the requested and actual bounds.
+Every active base interval is represented explicitly, including
+\(C_{d,j}=0\). Events outside the approved active interval are reported in the
+active-window audit and are not inserted into the active-period series.
+
+For candidate \(W=q\Delta\), each date is partitioned independently. The daily
+reset ensures that a window never crosses from date \(d\) into date \(d+1\).
+Only complete windows are used. A candidate width that does not divide the
+active period requires an explicit remainder policy and is rejected under the
+default policy.
 
 ## Suitability screen
 
@@ -121,12 +131,23 @@ are reported separately from the statistical decision.
 ## Statistical model and Fano-dispersion test
 
 For a fixed suitability-valid \(H\)-day block, candidate within-day window
-\(W=q\Delta\), and complete-window count
-\(m=m_{H,r,W}=\lfloor K_H/q\rfloor\), define
+\(W=q\Delta\), and complete windows per day
+\(k_W=\lfloor K_A/q\rfloor\), define
 
 \[
-N_i=\sum_{j=(i-1)q}^{iq-1}C_j,\qquad i=1,\ldots,m.
+N_{d,i}=\sum_{j=(i-1)q}^{iq-1}C_{d,j},
+\qquad d=1,\ldots,H,\quad i=1,\ldots,k_W.
 \]
+
+The pooled sample contains
+
+\[
+m_{H,W}=Hk_W
+\]
+
+non-overlapping daily-reset observations. The daily aggregation boundaries
+are preserved, while the resulting counts are pooled only inside this one
+concrete macro block for the Fano estimate.
 
 Under a homogeneous Poisson process with constant arrival rate \(\lambda\),
 the increments in disjoint intervals of length \(W\) are independent and
@@ -219,7 +240,7 @@ the implementation and exposes the observed distance to both rejection
 boundaries; the interval and \(p\)-value formulations are equivalent for the
 central, equal-tail two-sided test.
 
-![Algorithm for the nested Poisson-compatible window diagnostic](within_horizon_fano_algorithm.svg)
+![Algorithm for rolling Poisson-compatible pair selection](within_horizon_fano_algorithm.svg)
 
 The chi-square approximation requires sufficiently many counts and independent,
 identically distributed Poisson increments. It tests the equidispersion
@@ -230,165 +251,91 @@ multiplicity adjustment is applied across candidate windows or sliding blocks,
 so the outputs form an explicit, reproducible model-compatibility selection
 procedure rather than a familywise confirmatory test.
 
-## First stage: evaluate within-day windows inside one block
+## Per-increment pair search
 
-For each fixed block \(B_{H,r}\), apply the suitability screen once. If the
-block passes, evaluate each \(W\in\mathcal W\) that leaves at least
-\(m_{\min}\) complete non-overlapping windows. For each evaluated candidate,
-report \(m\), \(\bar N\), \(S_N^2\), \(\widehat F_W\), the endpoints of
-\(\mathcal I_{1-\alpha}\), its width
+At rolling start \(b_r\), form one concrete candidate block for every supplied
+\(H\in\mathcal H\). For each \((H,W)\) pair:
 
-\[
-D_W=
-\frac{\chi^2_{1-\alpha/2,m-1}
--\chi^2_{\alpha/2,m-1}}{m-1},
-\]
+1. apply the suitability screen to the block's complete active-period base grid;
+2. aggregate each day independently into complete \(W\)-windows;
+3. pool the complete daily \(W\)-window counts only inside that \(H\)-day block;
+4. require \(m_{H,W}\geq m_{\min}\);
+5. calculate \(\bar N\), \(S_N^2\), \(\widehat F_W\), and the
+   \(100(1-\alpha)\%\) reference interval; and
+6. accept the pair when \(\widehat F_W\) lies inside the interval.
 
-and the acceptance decision.
+The package retains every accepted and rejected pair and its reason. A pair is
+rejected if the block is unsuitable, the candidate lacks coverage, or its Fano
+factor falls outside the configured interval.
 
-Define the block-level outcome
+## Pair recommendation rule
 
-\[
-A_{H,r}
-=
-\mathbf 1\left\{
-\exists\,W\in\mathcal W:
-W\text{ is accepted in }B_{H,r}
-\right\}.
-\]
+Let \(\mathcal P_r\) be the accepted candidate pairs at increment \(r\). If
+\(\mathcal P_r\) is empty, the increment returns `no_reliable_pair` and no
+recommended daily table.
 
-If several windows are accepted, their individual diagnostics are retained;
-the block is not represented by a single \(A_{H,r}\) alone.
-
-## Second stage: compare day horizons by repeated blocks
-
-For each \(H\in\mathcal H\), form successive complete blocks beginning at
-\(b_{H,1}\) and advancing by \(s_H\) until no further complete block fits
-within the observed subsequence. Sliding blocks may overlap, so block outcomes
-should not be treated as independent replicates.
-
-This stage assesses the stability of the within-day homogeneous Poisson
-assumption. A horizon is defensible when that assumption is supported in a
-sufficiently large proportion of blocks, with adequate valid-block coverage,
-small departure from equidispersion, and useful diagnostic precision. A
-horizon is rejected when it captures too much day-to-day variation or when its
-acceptance is based on too few suitable blocks to support a reliable
-conclusion.
-
-Let \(R_H\) be the number of attempted blocks, \(V_H\) the number of
-suitability-valid blocks, and \(A_H=\sum_{r\in\mathcal V_H}A_{H,r}\) the
-number of suitability-valid blocks for which at least one within-day candidate
-was accepted. Here, \(\mathcal V_H\) indexes suitability-valid blocks,
-including valid blocks in which none of the candidate windows has adequate
-coverage.
-
-The main horizon-level summaries are
+Otherwise, select the narrowest accepted micro-window:
 
 \[
-P_H=\frac{V_H}{R_H}
+W_r^*=\min\{W:(H,W)\in\mathcal P_r\}.
 \]
 
-and
+Then select among the macro horizons that support \(W_r^*\). The default is the
+shortest such horizon:
 
 \[
-Q_H=
-\begin{cases}
-A_H/V_H, & V_H>0,\\
-\text{undefined}, & V_H=0.
-\end{cases}
+H_r^*=\min\{H:(H,W_r^*)\in\mathcal P_r\}.
 \]
 
-Thus \(P_H\) is the suitability-valid proportion and \(Q_H\) is the conditional
-Poisson-acceptance rate. \(Q_H\) is undefined when \(V_H=0\); reporting it as
-zero would incorrectly convert an absence of evidence into a failed
-diagnostic. Two additional summaries are computed over all candidate-window
-evaluations that reached the Fano diagnostic:
+A longer-horizon preference may be configured explicitly. Thus, closeness of a
+Fano point estimate to 1 or interval width is reported diagnostically but is not
+allowed to override the operational rule that prefers the narrowest accepted
+micro-window.
+
+## Rolling increments
+
+After increment \(r\), advance the start date by
 
 \[
-\overline D_H
-=\operatorname{mean}(D_W)
+b_{r+1}=b_r+s_R.
 \]
 
-and
+The default is \(s_R=1\) calendar day. The advance is configurable and must be
+a positive whole number of days. At the new start, the complete
+\(\mathcal H\times\mathcal W\) search is repeated. Neither \(H_r^*\) nor
+\(W_r^*\) is reused as authority for the next increment; each may change.
 
-\[
-M_H=\operatorname{median}\left(\left|\widehat F_W-1\right|\right).
-\]
+Adjacent increments overlap when \(s_R<H\). Their results are therefore not
+independent replicates. The design treats overlap as an operational rolling
+view, not as additional sample replication for inference.
 
-The former measures average reference-interval width, and the latter measures
-typical departure from Poisson equidispersion.
+The selected pair produces one daily representation containing exactly the
+complete dates in its concrete macro block. The daily reset is retained in
+both the pooled test and the exported table.
 
-## Horizon recommendation rule
+## Reporting
 
-Let \(p_{\min}\), \(v_{\min}\), and \(\epsilon\) denote, respectively, the
-minimum required suitability-valid proportion, minimum required number of
-suitability-valid blocks, and acceptance-rate tolerance. A candidate horizon
-first passes the reliability gate if
+For every increment, report:
 
-\[
-Q_H\text{ is defined},\qquad P_H\geq p_{\min},\qquad V_H\geq v_{\min}.
-\]
+- the approved active interval and outside-activity audit;
+- candidate \(\mathcal H\), candidate \(\mathcal W\), \(s_R\), \(\Delta\),
+  and the full candidate-pair audit;
+- suitability, coverage, \(m_{H,W}\), \(\bar N\), \(S_N^2\),
+  \(\widehat F_W\), confidence bounds, and acceptance for every pair;
+- selected \(H_r^*\), selected \(W_r^*\), and concrete macro bounds;
+- daily table row count and period labels; and
+- `no_reliable_pair` when no candidate passes.
 
-Among reliability-qualified horizons, let
+The default operational settings remain \(\bar C_{\min}=5\),
+\(z_{\max}=0.10\), \(m_{\min}=30\), and \(1-\alpha=0.90\). Candidate H and
+W lists, roll step, boundary policy, and width/horizon preferences must be
+reported for every study.
 
-\[
-Q_{\max}=\max_H Q_H.
-\]
-
-Retain every horizon satisfying
-
-\[
-Q_H\geq Q_{\max}-\epsilon.
-\]
-
-Rank the retained horizons lexicographically by:
-
-1. smallest \(M_H\);
-2. smallest \(\overline D_H\); and
-3. shortest \(H\), unless the longer-horizon preference is explicitly
-   configured.
-
-If no horizon passes the reliability gate, the procedure returns no
-recommendation. Every candidate receives an audit record identifying whether
-it was selected, retained as a runner-up, or rejected and, for rejected
-candidates, the specific gate and observed-versus-required values.
-
-## Selection and reporting of the nested pair
-
-The implemented horizon recommender returns a duration \(H^*\) and one concrete block of that duration. For a unique nested \((W^*,H^*)\), the concrete block is partitioned into daily active periods. Each candidate width is aggregated independently within every day, and the complete daily micro-window counts are pooled only across that selected block.
-
-The pooled Fano factor and confidence interval are then used to retain accepted widths. A deterministic second-stage rule ranks those accepted widths by absolute deviation from 1, confidence-band width, and the intended operational preference. The rule is fixed before inspecting the results, and the output reports all candidate pooled diagnostics. Observations from overlapping sliding blocks used to tune the macro duration do not enter the final pooled micro-window test.
-
-The minimum reporting set for a journal study is:
-
-- the arrival-time source, observation span, and definition of the consecutive
-  subsequence;
-- \(\Delta\), \(\mathcal W\), \(\mathcal H\), \(s_H\), boundary policy, and
-  timezone policy;
-- \(\bar C_{\min}\), \(z_{\max}\), \(m_{\min}\), and \(1-\alpha\);
-- for each block, suitability diagnostics, evaluated and accepted windows,
-  Fano statistics, confidence bounds, and reasons for rejection;
-- for each horizon, \(R_H\), \(V_H\), \(A_H\), \(P_H\), \(Q_H\),
-  \(\overline D_H\), and \(M_H\), with undefined values retained as undefined;
-- the horizon reliability thresholds, tolerance, tie-break configuration, and
-  complete candidate audit; and
-- the prespecified rule used to identify \(W^*\), if a unique nested pair is
-  required.
-
-Because the final result is scale- and sample-dependent, the recommended
-horizon and accepted within-day window set—and any study-specific
-\((W^*,H^*)\) derived from them—state that a homogeneous Poisson assumption is
-reasonable for the selected within-day counts over the selected multi-day
-block. This is a local, resolution-specific justification for the horizon,
-not a claim that the entire arrival process has one global rate.
-
-For the current implementation, the default operational settings are
-\(\bar C_{\min}=5\), \(z_{\max}=0.10\), \(m_{\min}=30\), and
-\(1-\alpha=0.90\). The default horizon recommendation settings are
-\(p_{\min}=0.80\), \(v_{\min}=10\), \(\epsilon=0.02\), and a preference for
-the shorter horizon after the preceding gates and tie-breaks. Any study that
-uses different settings must report the study-specific values.
+A selected pair states that the pooled counts are compatible with Poisson
+equidispersion for that increment under the configured interval. It does not
+prove that the complete point process is homogeneous Poisson or that the same
+pair will remain valid after the next roll.
 
 ## Algorithmic workflow
 
-![Two-stage process for selecting a within-day window and a day horizon](window_selection_algorithm_process.svg)
+![Rolling H/W pair selection](window_selection_algorithm_process.svg)
