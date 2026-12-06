@@ -4,21 +4,21 @@ A Python package for rolling selection and modeling of higher-event-rate count t
 
 ## Overview
 
-The primary workflow re-estimates a compatible `(H, W)` pair for each increment:
+The primary API re-estimates a macro horizon `H`, micro-window `W`, and model family at every rolling increment:
 
-1. Screen the timestamp stream and approve its recurring daily active period.
-2. Supply candidate macro horizons `H` and candidate micro-window widths `W`.
-3. Reset micro-windows and autoregressive history at each active-period boundary.
-4. Accept an equidispersed candidate through the Poisson Fano branch.
-5. If the Fano result is overdispersed, fit a transformed-count Gaussian-process representation with same-day Markov features and an NB variance estimate.
-6. Report underdispersion explicitly when a residual candidate falls below the Poisson interval.
-7. Select the narrowest model-valid `W`, then apply the configured horizon preference.
-8. Return a model family, sample variance report, tail-corrected bounds, and daily table.
-9. Advance by `roll_step` and refit H, W, AR order, GP, and dispersion independently.
+1. Screen the timestamp stream and approve its recurring daily active window.
+2. Build complete zero-filled hourly counts inside that window.
+3. Reset micro-window partitions and same-day autoregressive history at each active-period boundary.
+4. Retain equidispersed candidates through the Poisson Fano branch.
+5. For rejected overdispersed candidates, fit a transformed-count Gaussian process with same-day Markov lag features and estimate NB dispersion.
+6. Report underdispersion explicitly instead of forcing an NB fit.
+7. Select the narrowest model-valid `W`, then apply the configured H tie-break.
+8. Return the model family, GP/AR diagnostics, direct sample variance, NB estimate, tail-corrected bounds, and daily table.
+9. Advance by `roll_step` and refit every component independently.
 
-A prior increment's selection is not carried forward. `no_reliable_pair` occurs only when every candidate fails suitability, coverage, GP/AR validation, dispersion fitting, or finite-sample variance validation.
+A previous increment's H, W, model family, Markov order, GP parameters, or dispersion estimate is not carried forward. `no_reliable_pair` occurs only when every candidate fails a required suitability, coverage, model-fit, residual, tail-support, or variance validation gate.
 
-The package rejects sparse or zero-heavy series before model fitting. See the executable [API overview notebook](notebooks/api_overview.ipynb) for the original Poisson workflow and [the consolidated design](documentation/count_data_modeling_design.md) for the complete statistical design.
+The detailed executable examples for active-window screening, two-increment selection, model-family reporting, largest-valid-W illustration, variance bounds, and daily tables are in [notebooks/api_overview.ipynb](notebooks/api_overview.ipynb). The complete statistical specification is in [documentation/count_data_modeling_design.md](documentation/count_data_modeling_design.md).
 
 ## Installation
 
@@ -32,13 +32,14 @@ uv sync
 
 ```python
 from count_ts_window_selector import (
+    CountModelConfig,
     RollingWindowConfig,
     WindowSelectionConfig,
     roll_macro_window,
     select_active_window,
 )
 
-data_file = "data/london-fire-brigade_timestamp_events.csv"
+data_file = "data/seattle-library-checkouts_timestamp_events_2019_H1.csv"
 active = select_active_window(data_file, base_resolution="1h")
 active_window = (
     active["active_window"]["start"],
@@ -47,12 +48,13 @@ active_window = (
 
 increments = roll_macro_window(
     data_file,
-    candidate_windows=[1, 2, 3],
-    candidate_horizons=["3 days", "7 days", "14 days"],
+    candidate_windows=[1, 2, 5, 10],
+    candidate_horizons=["14 days", "30 days"],
     active_window=active_window,
-    start_date="2024-01-07",
+    start_date="2019-02-16",
     base_resolution="1h",
     config=WindowSelectionConfig(min_windows=30),
+    model_config=CountModelConfig(),
     rolling_config=RollingWindowConfig(
         roll_step="1 day",
         max_increments=2,
@@ -64,10 +66,13 @@ for increment in increments:
     print(increment["requested_start_date"])
     print(increment["macro_window"])
     print(increment["recommended_window"])
+    print(increment["model_family"])
+    print(increment["model_result"])
+    print(increment["variance_report"])
     print(increment["daily_table"])
 ```
 
-The candidate horizons and candidate micro-windows are user-supplied. `roll_step` defaults to one calendar day and can be changed to another positive whole-day value. Each increment contains its candidate audit, selected block, `recommended_window`, and independent `daily_table`.
+The candidate horizons and micro-windows are user-supplied. `roll_step` defaults to one calendar day and must be a positive whole-day duration. Each increment independently returns its audit, selected H/W, model family, GP/AR result, variance report, and daily table.
 
 Useful increment fields are:
 
@@ -97,7 +102,48 @@ variance_report = report_window_variance(
 print(variance_report["raw_sample"])
 ```
 
-A complete two-increment example is available in [notebooks/api_overview.ipynb](notebooks/api_overview.ipynb).
+For detailed, executable Seattle and Olist examples, including the package-native narrowest-W result and a largest-valid-W illustration, use [notebooks/api_overview.ipynb](notebooks/api_overview.ipynb).
+
+## Standalone GP/AR Count Model
+
+`fit_window_count_model` fits the transformed-count GP and same-day autoregressive representation for one set of daily active-window counts. It selects the Markov order on held-out complete days and classifies residual dispersion:
+
+```python
+from count_ts_window_selector import CountModelConfig, fit_window_count_model
+
+result = fit_window_count_model(
+    daily_counts,
+    included_dates=dates,
+    window_size=10,
+    config=CountModelConfig(max_markov_order=2),
+)
+
+print(result["status"])
+print(result["model_family"])
+print(result["markov_order"])
+print(result["variance_report"])
+```
+
+`daily_counts` contains one equal-length base-resolution array per complete active day. AR history never crosses a day boundary. Fitted candidates currently report `poisson` or `negative_binomial`; a separately selectable quasi-Poisson model remains planned.
+
+## Direct Variance Report
+
+`report_window_variance` supports both an already prepared count sample and a concrete source-data H/W request:
+
+```python
+from count_ts_window_selector import report_window_variance
+
+report = report_window_variance(
+    windowed_counts=[10, 12, 9, 15, 11],
+    fitted_means=fitted_means,
+    alpha=estimated_alpha,
+)
+
+print(report["raw_sample"])
+print(report["finite_sample_decomposition"])
+```
+
+The report separates direct sample variance, NB conditional/total variance, the exact empirical tail correction, the tight tail-corrected bound, and the conservative bound. Population-bound fields are `unidentified` unless explicit tail assumptions are supplied.
 
 ## Count-Series API
 
@@ -140,9 +186,7 @@ print(active["outside_event_count"])
 
 ## Lower-Level Horizon Evaluation
 
-For diagnostics on one explicitly supplied horizon, pass the approved active
-window to the lower-level evaluator. The primary rolling API should be used when
-after each increment you need both H and W to be re-estimated:
+For one exploratory horizon, pass the approved active window to `evaluate_horizon`. The primary operational interface remains `roll_macro_window`, which performs fresh H/W/model re-estimation at every increment:
 
 ```python
 from count_ts_window_selector import WindowSelectionConfig, evaluate_horizon
@@ -203,10 +247,7 @@ if selected is not None:
     )
 ```
 
-`selected_window` is ranked by dispersion deviation from 1, confidence-band
-width, and window length. It is diagnostic only. The operational rolling API
-instead evaluates all supplied candidate H values at the current start and
-reselects the narrowest Fano-compatible W.
+`selected_window` is ranked by dispersion deviation from 1, confidence-band width, and window length. It is a lower-level Fano diagnostic only. The operational rolling API evaluates every supplied H/W, attempts the GP/AR/NB fallback for suitable overdispersed candidates, and selects the narrowest model-valid W.
 
 The selected-window TSEDA CSV is saved with `window_midpoint` and
 `arrival_intensity` columns. The midpoint represents the temporal center of
@@ -236,9 +277,7 @@ intervals.
 
 ## Exploratory Global Horizon Tuning
 
-Candidate horizon lengths can also be compared by stepping through the available
-dataset. This is an exploratory dataset-level view; rolling pair selection does
-not carry its result into later increments:
+Candidate horizon lengths can also be compared with the legacy Fano acceptance summaries. This remains exploratory and does not carry a global result into the rolling operation:
 
 ```python
 from count_ts_window_selector import WindowSelectionConfig, tune_horizon_windows
@@ -336,4 +375,10 @@ uv run count-ts-window-selector 12 10 9 11 13 8 14 11 10 9 --candidate-window 5 
 
 A fully active calendar day should be supplied as `active_window=("00:00", "24:00")`. The explicit `24:00` end avoids ambiguity with a circular midnight-crossing interval.
 
-The package is intended for non-hurdle, Poisson-like count processes. Sparse or zero-heavy data should be addressed with hurdle or zero-inflated models instead.
+## Client-Side Error Profiling
+
+The package performs the minimum model validation required for selection and exports the fit diagnostics and variance accounting. Detailed post-GP residual profiling remains a client responsibility: clients can add residual plots, calibration checks, influence diagnostics, heteroscedasticity tests, nonlinear-dependence analysis, and domain-specific stress tests without rerunning H/W selection.
+
+The authoritative design requires reproducible fitted means, residuals, Pearson residuals, fold masks, uncertainty, AR metadata, and GP kernel metadata to support this work. Full row-level client-profile export is documented and remains an implementation extension; do not treat it as already complete.
+
+The package targets dense, non-hurdle count data. Sparse or zero-heavy streams remain unsuitable and should be addressed with hurdle or zero-inflated models outside this workflow. Poisson acceptance does not prove a homogeneous point process, and NB acceptance does not prove a Gamma-Poisson mechanism.
