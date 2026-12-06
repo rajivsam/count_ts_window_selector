@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import re
+import warnings
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -25,12 +26,16 @@ __all__ = [
     "HorizonRecommendationConfig",
     "MicroWindowRecommendationConfig",
     "RollingWindowConfig",
+    "VarianceReportConfig",
+    "CountModelConfig",
     "select_active_window",
     "check_data_suitability",
     "filter_candidate_windows",
     "aggregate_counts_by_window",
     "compute_fano_factor",
     "compute_fano_confidence_interval",
+    "report_window_variance",
+    "fit_window_count_model",
     "select_time_window",
     "extract_horizon",
     "extract_active_horizon",
@@ -169,6 +174,60 @@ class RollingWindowConfig:
             raise ValueError("roll_step must contain a whole number of calendar days.")
         if self.max_increments is not None and self.max_increments <= 0:
             raise ValueError("max_increments must be positive when supplied.")
+
+
+@dataclass(frozen=True)
+class VarianceReportConfig:
+    """Control finite-sample tail correction for variance reports."""
+
+    truncation_quantile: float = 0.99
+    min_tail_observations: int = 1
+    confidence_level: float = 0.95
+    population_tail_upper_bound: float | None = None
+    population_tail_second_moment_upper_bound: float | None = None
+    bootstrap_replicates: int = 100
+    bootstrap_seed: int = 0
+
+    def __post_init__(self) -> None:
+        if not 0.0 < self.truncation_quantile < 1.0:
+            raise ValueError("truncation_quantile must be in (0, 1).")
+        if self.min_tail_observations <= 0:
+            raise ValueError("min_tail_observations must be positive.")
+        if not 0.0 < self.confidence_level < 1.0:
+            raise ValueError("confidence_level must be in (0, 1).")
+        if self.population_tail_upper_bound is not None and not (
+            0.0 <= self.population_tail_upper_bound <= 1.0
+        ):
+            raise ValueError("population_tail_upper_bound must be between 0 and 1.")
+        if (
+            self.population_tail_second_moment_upper_bound is not None
+            and self.population_tail_second_moment_upper_bound < 0
+        ):
+            raise ValueError("population_tail_second_moment_upper_bound must be non-negative.")
+        if self.bootstrap_replicates < 0:
+            raise ValueError("bootstrap_replicates must be non-negative.")
+
+
+@dataclass(frozen=True)
+class CountModelConfig:
+    """Control increment-local GP, Markov, and overdispersion fallback fitting."""
+
+    max_markov_order: int = 2
+    validation_days: int = 2
+    minimum_training_days: int = 3
+    gp_noise: float = 0.05
+    gp_random_state: int = 0
+    variance_config: VarianceReportConfig = VarianceReportConfig()
+
+    def __post_init__(self) -> None:
+        if self.max_markov_order < 0:
+            raise ValueError("max_markov_order must be non-negative.")
+        if self.validation_days <= 0:
+            raise ValueError("validation_days must be positive.")
+        if self.minimum_training_days <= 0:
+            raise ValueError("minimum_training_days must be positive.")
+        if self.gp_noise <= 0:
+            raise ValueError("gp_noise must be positive.")
 
 
 def _coerce_count_series(series: Sequence[float] | Iterable[float] | np.ndarray) -> np.ndarray:
@@ -331,6 +390,626 @@ def compute_fano_confidence_interval(
     return {
         "fano_lower": lower_bound,
         "fano_upper": upper_bound,
+    }
+
+
+def report_window_variance(
+    windowed_counts: Sequence[float] | Iterable[float] | np.ndarray | None = None,
+    *,
+    data: str | Path | Sequence[datetime | Mapping[str, Any]] | Iterable[datetime | Mapping[str, Any]] | None = None,
+    active_window: Sequence[time | str] | Mapping[str, time | str] | None = None,
+    start_date: datetime | date | str | None = None,
+    horizon_window: timedelta | int | float | str | None = None,
+    window_size: int | None = None,
+    datetime_column: str = "timestamp",
+    count_column: str | None = None,
+    base_resolution: timedelta | int | float | str = "1h",
+    selection_config: WindowSelectionConfig | None = None,
+    fitted_means: Sequence[float] | Iterable[float] | np.ndarray | None = None,
+    alpha: float | None = None,
+    model_family: str | None = None,
+    config: VarianceReportConfig | None = None,
+    observation_ids: Sequence[str] | Iterable[str] | None = None,
+    window_identity: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Report raw and tail-corrected finite-sample variance for one micro-window sample."""
+
+    if config is None:
+        config = VarianceReportConfig()
+    extracted_identity: dict[str, Any] = dict(window_identity or {})
+    if windowed_counts is None:
+        if data is None or active_window is None or start_date is None or window_size is None:
+            raise ValueError(
+                "Provide windowed_counts or data, active_window, start_date, and window_size."
+            )
+        evaluation = evaluate_horizon(
+            data,
+            [window_size],
+            active_window=active_window,
+            start_date=start_date,
+            horizon_window=horizon_window,
+            datetime_column=datetime_column,
+            count_column=count_column,
+            base_resolution=base_resolution,
+            config=selection_config,
+        )
+        windows_per_day = int(evaluation["active_slots_per_day"]) // int(window_size)
+        counts = np.concatenate(
+            [
+                np.asarray(day_counts, dtype=float)[: windows_per_day * int(window_size)]
+                .reshape(windows_per_day, int(window_size))
+                .sum(axis=1)
+                for day_counts in evaluation["daily_counts"]
+            ]
+        )
+        extracted_identity.update(
+            {
+                "macro_window": evaluation["horizon_window"],
+                "macro_start_date": evaluation["start_date"],
+                "macro_end_date": evaluation["end_date"],
+                "micro_window": int(window_size),
+                "active_window": evaluation["active_window"],
+                "complete_day_count": evaluation["complete_day_count"],
+                "windows_per_day": windows_per_day,
+            }
+        )
+    else:
+        counts = np.asarray(list(windowed_counts), dtype=float).reshape(-1)
+    fano = compute_fano_factor(counts)
+    interval = compute_fano_confidence_interval(
+        counts,
+        confidence_level=config.confidence_level,
+    )
+    raw_sample = {
+        **fano,
+        "sample_size": int(counts.size),
+        "sample_standard_deviation": float(np.sqrt(fano["variance"])),
+        "fano_lower": interval["fano_lower"],
+        "fano_upper": interval["fano_upper"],
+        "dispersion_direction": (
+            "equidispersed"
+            if interval["fano_lower"] <= fano["fano_factor"] <= interval["fano_upper"]
+            else "overdispersed" if fano["fano_factor"] > interval["fano_upper"] else "underdispersed"
+        ),
+        "zero_observation_proportion": float(np.mean(counts == 0)),
+    }
+    report: dict[str, Any] = {
+        "window_identity": {
+            **extracted_identity,
+            "sample_size": int(counts.size),
+            "observation_ids": list(observation_ids) if observation_ids is not None else None,
+        },
+        "raw_sample": raw_sample,
+        "model_adjusted_status": "not_fitted",
+        "finite_sample_decomposition": None,
+        "uncertainty": {"bootstrap_status": "not_computed"},
+    }
+    if fitted_means is None:
+        return report
+
+    means = np.asarray(list(fitted_means), dtype=float).reshape(-1)
+    if means.size != counts.size:
+        raise ValueError("fitted_means must contain one value per windowed count.")
+    if np.any(~np.isfinite(means)) or np.any(means <= 0):
+        raise ValueError("fitted_means must be finite and strictly positive.")
+    residual = counts - means
+    alpha_moment = float(
+        np.sum(np.square(residual) - means) / np.sum(np.square(means))
+    )
+    selected_alpha = alpha_moment if alpha is None else float(alpha)
+    if not np.isfinite(selected_alpha) or selected_alpha <= 0:
+        report["model_adjusted_status"] = "underdispersed_or_nonpositive_alpha"
+        report["nb_fit"] = {
+            "alpha_moment": alpha_moment,
+            "alpha": selected_alpha,
+            "converged": False,
+            "identifiability_passed": False,
+            "model_family": model_family,
+        }
+        return report
+
+    threshold = float(np.quantile(means, config.truncation_quantile))
+    bulk = means <= threshold
+    tail = ~bulk
+    tail_count = int(np.sum(tail))
+    mean_fitted = float(np.mean(means))
+    intensity_variance = float(np.var(means, ddof=1)) if means.size > 1 else 0.0
+    conditional_variances = means + selected_alpha * np.square(means)
+    bulk_variance = float(np.mean(conditional_variances[bulk])) * float(np.mean(bulk))
+    tail_variance = float(np.mean(conditional_variances[tail])) * float(np.mean(tail)) if tail_count else 0.0
+    qp_bulk_dispersion = 1.0 + selected_alpha * threshold
+    bulk_qp_variance = qp_bulk_dispersion * float(np.sum(means[bulk])) / float(means.size)
+    exact_tail_correction = (
+        selected_alpha * float(np.sum(np.square(means[tail]) - threshold * means[tail]))
+        / float(means.size)
+    )
+    conservative_tail_correction = (
+        selected_alpha * float(np.sum(np.square(means[tail]))) / float(means.size)
+    )
+    nb_total = float(np.mean(conditional_variances)) + intensity_variance
+    tight_bound = qp_bulk_dispersion * mean_fitted + intensity_variance + exact_tail_correction
+    conservative_bound = (
+        qp_bulk_dispersion * mean_fitted
+        + intensity_variance
+        + conservative_tail_correction
+    )
+    maximum_bound = (
+        (1.0 + selected_alpha * float(np.max(means))) * mean_fitted
+        + intensity_variance
+    )
+    plug_in_bound = (
+        qp_bulk_dispersion * float(np.mean(counts))
+        + intensity_variance
+        + exact_tail_correction
+    )
+    tail_probability = config.population_tail_upper_bound
+    tail_second_moment = config.population_tail_second_moment_upper_bound
+    population_bound = None
+    population_bound_status = "unidentified"
+    if tail_probability is not None and tail_second_moment is not None:
+        population_bound = (
+            qp_bulk_dispersion * mean_fitted
+            + intensity_variance
+            + selected_alpha * tail_probability * tail_second_moment
+        )
+        population_bound_status = "conservative_assumption_supplied"
+
+    decomposition = {
+        "truncation_policy": "empirical_quantile",
+        "tail_policy": "exact_empirical",
+        "selected_threshold_M": threshold,
+        "selected_quantile": config.truncation_quantile,
+        "no_observed_tail": tail_count == 0,
+        "bulk_observation_count": int(np.sum(bulk)),
+        "tail_observation_count": tail_count,
+        "bulk_observation_proportion": float(np.mean(bulk)),
+        "tail_observation_proportion": float(np.mean(tail)),
+        "nominal_tail_fraction": 1.0 - config.truncation_quantile,
+        "estimated_population_tail_probability": tail_probability,
+        "bulk_intensity_mean": float(np.mean(means[bulk])) if np.any(bulk) else None,
+        "tail_intensity_mean": float(np.mean(means[tail])) if tail_count else None,
+        "bulk_intensity_mass": float(np.sum(means[bulk])) / float(np.sum(means)),
+        "tail_intensity_mass": float(np.sum(means[tail])) / float(np.sum(means)),
+        "bulk_conditional_variance": bulk_variance,
+        "tail_conditional_variance": tail_variance,
+        "qp_bulk_dispersion_factor": qp_bulk_dispersion,
+        "exact_tail_correction": exact_tail_correction,
+        "conservative_tail_correction": conservative_tail_correction,
+        "fitted_intensity_variance": intensity_variance,
+        "direct_sample_variance": raw_sample["variance"],
+        "nb_conditional_variance_estimate": float(np.mean(conditional_variances)),
+        "nb_total_variance_estimate": nb_total,
+        "tight_tail_corrected_bound": tight_bound,
+        "conservative_tail_corrected_bound": conservative_bound,
+        "sample_conditional_maximum_bound": maximum_bound,
+        "qp_observed_mean_plugin_bound": plug_in_bound,
+        "population_bound": population_bound,
+        "population_bound_status": population_bound_status,
+    }
+    report["model_adjusted_status"] = "estimated"
+    report["model_family"] = model_family
+    report["nb_fit"] = {
+        "alpha_moment": alpha_moment,
+        "alpha": selected_alpha,
+        "size_r": 1.0 / selected_alpha,
+        "fitted_p_summary": {
+            "minimum": float(np.min((1.0 / selected_alpha) / (1.0 / selected_alpha + means))),
+            "maximum": float(np.max((1.0 / selected_alpha) / (1.0 / selected_alpha + means))),
+        },
+        "quasi_poisson_phi": float(np.mean(means + selected_alpha * np.square(means)) / mean_fitted),
+        "converged": True,
+        "identifiability_passed": True,
+    }
+    report["finite_sample_decomposition"] = decomposition
+    uncertainty: dict[str, Any] = {
+        "bootstrap_method": "complete_observation_day",
+        "bootstrap_replicates_requested": config.bootstrap_replicates,
+        "bootstrap_status": "not_computed",
+        "tail_support_passed": tail_count == 0 or tail_count >= config.min_tail_observations,
+        "population_tail_upper_bound": tail_probability,
+        "population_tail_second_moment_upper_bound": tail_second_moment,
+    }
+    identifier_values = list(observation_ids) if observation_ids is not None else []
+    day_groups: dict[str, list[int]] = {}
+    for index, identifier in enumerate(identifier_values):
+        day_groups.setdefault(str(identifier).split(":", 1)[0], []).append(index)
+    if config.bootstrap_replicates and len(day_groups) >= 2:
+        rng = np.random.default_rng(config.bootstrap_seed)
+        day_names = list(day_groups)
+        bootstrap_alpha: list[float] = []
+        bootstrap_thresholds: list[float] = []
+        bootstrap_tight: list[float] = []
+        bootstrap_conservative: list[float] = []
+        for _ in range(config.bootstrap_replicates):
+            sampled_days = rng.choice(day_names, size=len(day_names), replace=True)
+            indices = [index for day_name in sampled_days for index in day_groups[day_name]]
+            bootstrap_counts = counts[np.asarray(indices, dtype=int)]
+            bootstrap_means = means[np.asarray(indices, dtype=int)]
+            bootstrap_alpha_value = float(
+                np.sum(
+                    np.square(bootstrap_counts - bootstrap_means) - bootstrap_means
+                )
+                / np.sum(np.square(bootstrap_means))
+            )
+            if not np.isfinite(bootstrap_alpha_value) or bootstrap_alpha_value <= 0:
+                continue
+            bootstrap_threshold = float(
+                np.quantile(bootstrap_means, config.truncation_quantile)
+            )
+            bootstrap_bulk = bootstrap_means <= bootstrap_threshold
+            bootstrap_tail = ~bootstrap_bulk
+            bootstrap_intensity_variance = (
+                float(np.var(bootstrap_means, ddof=1))
+                if bootstrap_means.size > 1
+                else 0.0
+            )
+            bootstrap_exact = (
+                bootstrap_alpha_value
+                * float(
+                    np.sum(
+                        np.square(bootstrap_means[bootstrap_tail])
+                        - bootstrap_threshold * bootstrap_means[bootstrap_tail]
+                    )
+                )
+                / float(bootstrap_means.size)
+            )
+            bootstrap_conservative_tail = (
+                bootstrap_alpha_value
+                * float(np.sum(np.square(bootstrap_means[bootstrap_tail])))
+                / float(bootstrap_means.size)
+            )
+            base_bound = (
+                (1.0 + bootstrap_alpha_value * bootstrap_threshold)
+                * float(np.mean(bootstrap_means))
+                + bootstrap_intensity_variance
+            )
+            bootstrap_alpha.append(bootstrap_alpha_value)
+            bootstrap_thresholds.append(bootstrap_threshold)
+            bootstrap_tight.append(base_bound + bootstrap_exact)
+            bootstrap_conservative.append(base_bound + bootstrap_conservative_tail)
+        uncertainty["bootstrap_status"] = (
+            "computed" if bootstrap_tight else "no_positive_dispersion_replicates"
+        )
+        uncertainty["bootstrap_replicates_completed"] = len(bootstrap_tight)
+        if bootstrap_tight:
+            tail_probability = 1.0 - config.confidence_level
+            lower_quantile = 100.0 * tail_probability / 2.0
+            upper_quantile = 100.0 * (1.0 - tail_probability / 2.0)
+            uncertainty.update(
+                {
+                    "alpha_interval": np.percentile(
+                        bootstrap_alpha, [lower_quantile, upper_quantile]
+                    ).tolist(),
+                    "threshold_interval": np.percentile(
+                        bootstrap_thresholds, [lower_quantile, upper_quantile]
+                    ).tolist(),
+                    "tight_bound_interval": np.percentile(
+                        bootstrap_tight, [lower_quantile, upper_quantile]
+                    ).tolist(),
+                    "conservative_bound_interval": np.percentile(
+                        bootstrap_conservative, [lower_quantile, upper_quantile]
+                    ).tolist(),
+                }
+            )
+    elif identifier_values:
+        uncertainty["bootstrap_status"] = "insufficient_day_groups"
+    else:
+        uncertainty["bootstrap_status"] = "observation_day_ids_unavailable"
+    report["uncertainty"] = uncertainty
+    return report
+
+
+def fit_window_count_model(
+    daily_counts: Sequence[Sequence[float] | np.ndarray] | np.ndarray,
+    *,
+    included_dates: Sequence[date | str] | None = None,
+    window_size: int,
+    config: CountModelConfig | None = None,
+) -> dict[str, Any]:
+    """Fit a transformed-count GP and same-day AR structure to one H/W sample."""
+
+    from sklearn.exceptions import ConvergenceWarning
+    from sklearn.gaussian_process import GaussianProcessRegressor
+    from sklearn.gaussian_process.kernels import ConstantKernel, RBF, WhiteKernel
+    from sklearn.metrics import mean_squared_error
+    from sklearn.preprocessing import StandardScaler
+
+    if config is None:
+        config = CountModelConfig()
+    daily = [np.asarray(values, dtype=float).reshape(-1) for values in daily_counts]
+    if len(daily) < config.minimum_training_days + config.validation_days:
+        return {
+            "status": "rejected",
+            "model_family": None,
+            "rejection_codes": ["insufficient_gp_training_days"],
+            "diagnostics": {
+                "complete_day_count": len(daily),
+                "minimum_training_days": config.minimum_training_days,
+                "validation_days": config.validation_days,
+            },
+        }
+    if any(values.ndim != 1 for values in daily) or not daily:
+        raise ValueError("daily_counts must contain a non-empty sequence of one-dimensional arrays.")
+    slots_per_day = int(daily[0].size)
+    if any(values.size != slots_per_day for values in daily):
+        raise ValueError("Every day must contain the same number of base-resolution slots.")
+    if window_size <= 0 or slots_per_day % window_size:
+        raise CandidateWindowError("window_size must divide the daily active window evenly.")
+    aggregated_days = [
+        values.reshape(-1, window_size).sum(axis=1)
+        for values in daily
+    ]
+    windows_per_day = aggregated_days[0].size
+    if included_dates is None:
+        parsed_dates = [date(2000, 1, day_index + 1) for day_index in range(len(daily))]
+    else:
+        parsed_dates = [
+            value
+            if isinstance(value, date)
+            else date.fromisoformat(str(value).split("T", 1)[0])
+            for value in included_dates
+        ]
+    if len(parsed_dates) != len(aggregated_days):
+        raise ValueError("included_dates must contain one entry per day.")
+
+    candidates: list[dict[str, Any]] = []
+    maximum_order = min(config.max_markov_order, windows_per_day - 1)
+    for order in range(maximum_order + 1):
+        feature_rows: list[list[float]] = []
+        targets: list[float] = []
+        day_ids: list[int] = []
+        observation_ids: list[str] = []
+        window_counts: list[float] = []
+        for day_index, values in enumerate(aggregated_days):
+            for window_index in range(order, windows_per_day):
+                position = (window_index + 0.5) / windows_per_day
+                day_position = day_index / max(1, len(aggregated_days) - 1)
+                weekday = parsed_dates[day_index].weekday()
+                weekday_features = [float(weekday == value) for value in range(6)]
+                lag_features = [
+                    float(np.log1p(values[window_index - lag]))
+                    for lag in range(1, order + 1)
+                ]
+                feature_rows.append(
+                    [
+                        position,
+                        float(np.sin(2.0 * np.pi * position)),
+                        float(np.cos(2.0 * np.pi * position)),
+                        day_position,
+                        *weekday_features,
+                        *lag_features,
+                    ]
+                )
+                window_counts.append(float(values[window_index]))
+                targets.append(float(np.log1p(values[window_index])))
+                day_ids.append(day_index)
+                observation_ids.append(
+                    f"{parsed_dates[day_index].isoformat()}:{window_index}"
+                )
+        features = np.asarray(feature_rows, dtype=float)
+        target = np.asarray(targets, dtype=float)
+        day_array = np.asarray(day_ids, dtype=int)
+        counts = np.asarray(window_counts, dtype=float)
+        validation_indices = np.linspace(
+            1,
+            len(aggregated_days) - 1,
+            num=min(config.validation_days, len(aggregated_days) - 1),
+            dtype=int,
+        )
+        validation_indices = np.unique(validation_indices)
+        validation_mask = np.isin(day_array, validation_indices)
+        train_mask = ~validation_mask
+        if (
+            np.unique(day_array[train_mask]).size < config.minimum_training_days
+            or features[train_mask].shape[0] < 2
+            or features[validation_mask].shape[0] < 2
+        ):
+            continue
+        scaler = StandardScaler().fit(features[train_mask])
+        transformed_train = scaler.transform(features[train_mask])
+        transformed_validation = scaler.transform(features[validation_mask])
+        kernel = (
+            ConstantKernel(1.0, (1e-2, 1e3))
+            * RBF(length_scale=np.ones(transformed_train.shape[1]), length_scale_bounds=(1e-2, 1e3))
+            + WhiteKernel(noise_level=config.gp_noise, noise_level_bounds=(1e-5, 1e2))
+        )
+        validation_model = GaussianProcessRegressor(
+            kernel=kernel,
+            normalize_y=True,
+            random_state=config.gp_random_state,
+            n_restarts_optimizer=0,
+        )
+        with warnings.catch_warnings(record=True) as fit_warnings:
+            warnings.simplefilter("always", ConvergenceWarning)
+            validation_model.fit(transformed_train, target[train_mask])
+        prediction, prediction_std = validation_model.predict(
+            transformed_validation, return_std=True
+        )
+        validation_rmse = float(mean_squared_error(target[validation_mask], prediction) ** 0.5)
+        validation_means = np.maximum(
+            np.expm1(prediction + 0.5 * np.square(prediction_std)),
+            np.finfo(float).eps,
+        )
+        validation_counts = counts[validation_mask]
+        candidates.append(
+            {
+                "markov_order": order,
+                "validation_rmse": validation_rmse,
+                "convergence_warning_count": sum(
+                    issubclass(item.category, ConvergenceWarning) for item in fit_warnings
+                ),
+                "validation_means": validation_means,
+                "validation_counts": validation_counts,
+                "validation_day_ids": day_array[validation_mask].tolist(),
+                "features": features,
+                "target": target,
+                "counts": counts,
+                "observation_ids": observation_ids,
+            }
+        )
+    if not candidates:
+        return {
+            "status": "rejected",
+            "model_family": None,
+            "rejection_codes": ["markov_model_not_identifiable"],
+        }
+    selected = min(
+        candidates,
+        key=lambda candidate: (
+            float(candidate["validation_rmse"]),
+            int(candidate["markov_order"]),
+        ),
+    )
+    selected_features = np.asarray(selected["features"], dtype=float)
+    selected_target = np.asarray(selected["target"], dtype=float)
+    selected_counts = np.asarray(selected["counts"], dtype=float)
+    scaler = StandardScaler().fit(selected_features)
+    transformed_features = scaler.transform(selected_features)
+    kernel = (
+        ConstantKernel(1.0, (1e-2, 1e3))
+        * RBF(length_scale=np.ones(transformed_features.shape[1]), length_scale_bounds=(1e-2, 1e3))
+        + WhiteKernel(noise_level=config.gp_noise, noise_level_bounds=(1e-5, 1e2))
+    )
+    model = GaussianProcessRegressor(
+        kernel=kernel,
+        normalize_y=True,
+        random_state=config.gp_random_state,
+        n_restarts_optimizer=0,
+    )
+    with warnings.catch_warnings(record=True) as fit_warnings:
+        warnings.simplefilter("always", ConvergenceWarning)
+        model.fit(transformed_features, selected_target)
+    fitted_log, fitted_log_std = model.predict(transformed_features, return_std=True)
+    fitted_means = np.maximum(
+        np.expm1(fitted_log + 0.5 * np.square(fitted_log_std)),
+        np.finfo(float).eps,
+    )
+    validation_means = np.asarray(selected["validation_means"], dtype=float)
+    validation_counts = np.asarray(selected["validation_counts"], dtype=float)
+    residual_df = max(1, validation_counts.size - transformed_features.shape[1] - 1)
+    pearson_dispersion = float(
+        np.sum(np.square(validation_counts - validation_means) / validation_means)
+        / residual_df
+    )
+    dispersion_lower = float(stats.chi2.ppf(0.05, residual_df) / residual_df)
+    dispersion_upper = float(stats.chi2.ppf(0.95, residual_df) / residual_df)
+    dispersion_direction = (
+        "equidispersed"
+        if dispersion_lower <= pearson_dispersion <= dispersion_upper
+        else "overdispersed" if pearson_dispersion > dispersion_upper else "underdispersed"
+    )
+    full_sample_counts = np.concatenate(aggregated_days)
+    full_sample_report = report_window_variance(
+        full_sample_counts,
+        window_identity={"micro_window": window_size},
+    )
+    common_result = {
+        "functional_model": "gaussian_process_transformed_count",
+        "markov_order": int(selected["markov_order"]),
+        "markov_selection_score": float(selected["validation_rmse"]),
+        "fitted_means": fitted_means.tolist(),
+        "fitted_log_standard_deviation": fitted_log_std.tolist(),
+        "counts": selected_counts.tolist(),
+        "diagnostics": {
+            "pearson_dispersion": pearson_dispersion,
+            "pearson_dispersion_lower": dispersion_lower,
+            "pearson_dispersion_upper": dispersion_upper,
+            "residual_dispersion_direction": dispersion_direction,
+            "validation_rmse": float(selected["validation_rmse"]),
+            "training_observations": int(selected_counts.size),
+            "kernel": str(model.kernel_),
+            "selected_order_validation_convergence_warnings": int(
+                selected["convergence_warning_count"]
+            ),
+            "full_fit_convergence_warning_count": sum(
+                issubclass(item.category, ConvergenceWarning) for item in fit_warnings
+            ),
+        },
+    }
+    if dispersion_direction == "underdispersed":
+        return {
+            "status": "rejected",
+            "model_family": "underdispersed",
+            "rejection_codes": ["underdispersed_residuals"],
+            "variance_report": {
+                **full_sample_report,
+                "model_sample_size": int(selected_counts.size),
+            },
+            **common_result,
+        }
+    if dispersion_direction == "equidispersed":
+        poisson_report = report_window_variance(
+            full_sample_counts,
+            window_identity={"micro_window": window_size},
+        )
+        poisson_report["model_sample_size"] = int(selected_counts.size)
+        poisson_report["conditional_mean"] = {
+            "estimator": "gaussian_process_transformed_count",
+            "fitted_mean_summary": {
+                "minimum": float(np.min(fitted_means)),
+                "mean": float(np.mean(fitted_means)),
+                "maximum": float(np.max(fitted_means)),
+            },
+        }
+        return {
+            "status": "recommended",
+            "model_family": "poisson",
+            "rejection_codes": [],
+            "variance_report": poisson_report,
+            **common_result,
+        }
+
+    validation_alpha = float(
+        np.sum(np.square(validation_counts - validation_means) - validation_means)
+        / np.sum(np.square(validation_means))
+    )
+    variance_report = report_window_variance(
+        selected_counts,
+        fitted_means=fitted_means,
+        alpha=validation_alpha,
+        model_family="negative_binomial",
+        config=config.variance_config,
+        observation_ids=selected["observation_ids"],
+        window_identity={"micro_window": window_size},
+    )
+    alpha = variance_report.get("nb_fit", {}).get("alpha")
+    if alpha is None or alpha <= 0 or not variance_report.get("finite_sample_decomposition"):
+        return {
+            "status": "rejected",
+            "model_family": "overdispersed_unidentified",
+            "rejection_codes": ["non_positive_nb_dispersion"],
+            "variance_report": variance_report,
+            **common_result,
+        }
+    variance_report["raw_sample"] = full_sample_report["raw_sample"]
+    variance_report["window_identity"].update(
+        {
+            "sample_size": int(full_sample_counts.size),
+            "model_sample_size": int(selected_counts.size),
+            "micro_window": window_size,
+        }
+    )
+    variance_report["finite_sample_decomposition"]["direct_sample_variance"] = full_sample_report[
+        "raw_sample"
+    ]["variance"]
+    decomposition = variance_report["finite_sample_decomposition"]
+    tail_supported = decomposition["tail_observation_count"] == 0 or (
+        decomposition["tail_observation_count"] >= config.variance_config.min_tail_observations
+    )
+    if not tail_supported:
+        return {
+            "status": "rejected",
+            "model_family": "negative_binomial",
+            "rejection_codes": ["insufficient_tail_support"],
+            "variance_report": variance_report,
+            **common_result,
+        }
+    return {
+        "status": "recommended",
+        "model_family": "negative_binomial",
+        "rejection_codes": [],
+        "variance_report": variance_report,
+        **common_result,
     }
 
 
@@ -1216,6 +1895,11 @@ def evaluate_horizon(
                 "fano_upper": upper,
                 "confidence_band_width": upper - lower,
                 "confidence_level": config.confidence_level,
+                "dispersion_direction": (
+                    "equidispersed"
+                    if lower <= fano_value <= upper
+                    else "overdispersed" if fano_value > upper else "underdispersed"
+                ),
                 "accepted": lower <= fano_value <= upper,
             }
         )
@@ -2029,6 +2713,7 @@ def roll_macro_window(
     config: WindowSelectionConfig | None = None,
     micro_config: MicroWindowRecommendationConfig | None = None,
     rolling_config: RollingWindowConfig | None = None,
+    model_config: CountModelConfig | None = None,
 ) -> list[dict[str, Any]]:
     """Re-estimate the compatible (H, W) pair after each calendar-day advance."""
 
@@ -2036,6 +2721,8 @@ def roll_macro_window(
         rolling_config = RollingWindowConfig()
     if config is None:
         config = WindowSelectionConfig()
+    if model_config is None:
+        model_config = CountModelConfig()
     if micro_config is None:
         micro_config = MicroWindowRecommendationConfig(prefer_shorter_window=True)
     elif not micro_config.prefer_shorter_window:
@@ -2126,21 +2813,125 @@ def roll_macro_window(
                 config=micro_config,
             )
             if micro["recommended_window"] is None:
+                fitted_candidates: list[dict[str, Any]] = []
+                model_audit: list[dict[str, Any]] = []
+                for candidate in block["candidate_windows"]:
+                    fitted = fit_window_count_model(
+                        block["daily_counts"],
+                        included_dates=block["included_dates"],
+                        window_size=int(candidate["window_size"]),
+                        config=model_config,
+                    )
+                    audit_entry = {
+                        "window_size": int(candidate["window_size"]),
+                        "raw_fano_factor": float(candidate["fano_factor"]),
+                        "raw_fano_lower": float(candidate["fano_lower"]),
+                        "raw_fano_upper": float(candidate["fano_upper"]),
+                        "raw_dispersion_direction": (
+                            "overdispersed"
+                            if candidate["fano_factor"] > candidate["fano_upper"]
+                            else "underdispersed"
+                            if candidate["fano_factor"] < candidate["fano_lower"]
+                            else "equidispersed"
+                        ),
+                        "status": fitted.get("status"),
+                        "model_family": fitted.get("model_family"),
+                        "rejection_codes": fitted.get("rejection_codes", []),
+                    }
+                    model_audit.append(audit_entry)
+                    if fitted.get("status") == "recommended":
+                        fitted_candidates.append(
+                            {
+                                "window_size": int(candidate["window_size"]),
+                                "candidate_metrics": candidate,
+                                "model_result": fitted,
+                            }
+                        )
+                if not fitted_candidates:
+                    candidate_audit.append(
+                        {
+                            "macro_window": str(horizon),
+                            "outcome": "rejected",
+                            "reason": "no_reliable_model",
+                            "micro_recommendation": micro,
+                            "model_audit": model_audit,
+                        }
+                    )
+                    continue
+                selected_model = min(
+                    fitted_candidates,
+                    key=lambda item: int(item["window_size"]),
+                )
+                selected_model["model_result"]["variance_report"]["window_identity"].update(
+                    {
+                        "macro_window": str(horizon),
+                        "macro_start_date": block["start_date"],
+                        "macro_end_date": block["end_date"],
+                        "active_window": block["active_window"],
+                    }
+                )
+                pair = {
+                    "macro_window": str(horizon),
+                    "macro_window_days": horizon.total_seconds() / 86400.0,
+                    "recommended_window": int(selected_model["window_size"]),
+                    "selected_block": block,
+                    "micro_recommendation": micro,
+                    "model_family": selected_model["model_result"]["model_family"],
+                    "model_result": selected_model["model_result"],
+                    "variance_report": selected_model["model_result"]["variance_report"],
+                }
+                candidate_pairs.append(pair)
                 candidate_audit.append(
                     {
                         "macro_window": str(horizon),
-                        "outcome": "rejected",
-                        "reason": "no_accepted_micro_window",
-                        "micro_recommendation": micro,
+                        "outcome": "qualified",
+                        "recommended_window": pair["recommended_window"],
+                        "model_family": pair["model_family"],
+                        "model_audit": model_audit,
                     }
                 )
                 continue
+            selected_metrics = dict(micro["selected_metrics"])
+            width = int(micro["recommended_window"])
+            windows_per_day = int(block["active_slots_per_day"]) // width
+            aggregated_counts = np.concatenate(
+                [
+                    np.asarray(day_counts, dtype=float)[: windows_per_day * width]
+                    .reshape(windows_per_day, width)
+                    .sum(axis=1)
+                    for day_counts in block["daily_counts"]
+                ]
+            )
+            fitted_mean = np.full(
+                int(selected_metrics["number_of_windows"]),
+                float(selected_metrics["mean_count"]),
+                dtype=float,
+            )
+            raw_variance_report = report_window_variance(
+                aggregated_counts,
+                window_identity={
+                    "macro_window": str(horizon),
+                    "macro_start_date": block["start_date"],
+                    "macro_end_date": block["end_date"],
+                    "micro_window": width,
+                    "active_window": block["active_window"],
+                },
+            )
             pair = {
                 "macro_window": str(horizon),
                 "macro_window_days": horizon.total_seconds() / 86400.0,
                 "recommended_window": int(micro["recommended_window"]),
                 "selected_block": block,
                 "micro_recommendation": micro,
+                "model_family": "poisson",
+                "model_result": {
+                    "status": "recommended",
+                    "model_family": "poisson",
+                    "markov_order": 0,
+                    "fitted_means": fitted_mean.tolist(),
+                    "diagnostics": {"selection_basis": "fano_compatible"},
+                },
+                "variance_report": raw_variance_report,
             }
             candidate_pairs.append(pair)
             candidate_audit.append(
@@ -2148,6 +2939,7 @@ def roll_macro_window(
                     "macro_window": str(horizon),
                     "outcome": "qualified",
                     "recommended_window": pair["recommended_window"],
+                    "model_family": "poisson",
                 }
             )
 
@@ -2204,6 +2996,9 @@ def roll_macro_window(
                     "roll_step_days": step_days,
                     "recommended_window": width,
                     "micro_recommendation": selected_pair["micro_recommendation"],
+                    "model_family": selected_pair["model_family"],
+                    "model_result": selected_pair["model_result"],
+                    "variance_report": selected_pair["variance_report"],
                     "daily_table": daily_table,
                     "selected_block": block,
                     "candidate_audit": candidate_audit,
@@ -2223,6 +3018,9 @@ def roll_macro_window(
                     "roll_step_days": step_days,
                     "recommended_window": None,
                     "micro_recommendation": None,
+                    "model_family": None,
+                    "model_result": None,
+                    "variance_report": None,
                     "daily_table": None,
                     "selected_block": None,
                     "candidate_audit": candidate_audit,

@@ -1,22 +1,24 @@
 # count-ts-window-selector
 
-A Python package for selecting Poisson-compatible observation windows in higher-event-rate count time series.
+A Python package for rolling selection and modeling of higher-event-rate count time series.
 
 ## Overview
 
-The primary workflow is rolling selection of a compatible `(H, W)` pair for each increment:
+The primary workflow re-estimates a compatible `(H, W)` pair for each increment:
 
 1. Screen the timestamp stream and approve its recurring daily active period.
 2. Supply candidate macro horizons `H` and candidate micro-window widths `W`.
-3. For every candidate `(H, W)`, reset at the active-period start on each day and aggregate complete non-overlapping micro-windows.
-4. Compute pooled Fano diagnostics and accept a pair when the Fano factor lies inside its configured confidence interval.
-5. Select the narrowest accepted `W`, then apply the configured horizon preference.
-6. Build the increment's daily table from that selected pair.
-7. Advance by `roll_step` and re-estimate both `H` and `W` on the new data.
+3. Reset micro-windows and autoregressive history at each active-period boundary.
+4. Accept an equidispersed candidate through the Poisson Fano branch.
+5. If the Fano result is overdispersed, fit a transformed-count Gaussian-process representation with same-day Markov features and an NB variance estimate.
+6. Report underdispersion explicitly when a residual candidate falls below the Poisson interval.
+7. Select the narrowest model-valid `W`, then apply the configured horizon preference.
+8. Return a model family, sample variance report, tail-corrected bounds, and daily table.
+9. Advance by `roll_step` and refit H, W, AR order, GP, and dispersion independently.
 
-A prior increment's selection is not carried forward. If no pair passes, that increment returns `no_reliable_pair` rather than forcing a window.
+A prior increment's selection is not carried forward. `no_reliable_pair` occurs only when every candidate fails suitability, coverage, GP/AR validation, dispersion fitting, or finite-sample variance validation.
 
-The package intentionally targets higher-event-rate count series and rejects sparse, zero-heavy, or hurdle-style data before Fano-factor evaluation. See the executable [API overview notebook](notebooks/api_overview.ipynb) for a two-increment example on the six-month London dataset.
+The package rejects sparse or zero-heavy series before model fitting. See the executable [API overview notebook](notebooks/api_overview.ipynb) for the original Poisson workflow and [the consolidated design](documentation/count_data_modeling_design.md) for the complete statistical design.
 
 ## Installation
 
@@ -70,12 +72,30 @@ The candidate horizons and candidate micro-windows are user-supplied. `roll_step
 Useful increment fields are:
 
 - `increment_index` and `requested_start_date`;
-- `candidate_audit` for every candidate `H`;
-- `candidate_pairs` for every Fano-compatible `(H, W)` pair;
+- `candidate_audit` for every candidate `H` and W model branch;
+- `candidate_pairs` for every model-valid `(H, W)` pair;
+- `model_family`: currently `poisson` or `negative_binomial` (`quasi_poisson` remains a planned separately selectable family);
+- `model_result`, selected Markov order, and GP diagnostics;
+- `variance_report`, including direct sample variance, NB estimate, exact tail correction, and conservative bound;
 - `macro_window`, `macro_start_date`, and `macro_end_date`;
-- `recommended_window`;
-- `micro_recommendation` and `selected_block`; and
-- `daily_table`, with one row per operational day in that increment.
+- `recommended_window` and `daily_table`.
+
+A variance report can be requested for one concrete window directly:
+
+```python
+from count_ts_window_selector import WindowSelectionConfig, report_window_variance
+
+variance_report = report_window_variance(
+    data=data_file,
+    active_window=active_window,
+    start_date="2024-01-07",
+    horizon_window="7 days",
+    window_size=1,
+    base_resolution="1h",
+    selection_config=WindowSelectionConfig(min_windows=2),
+)
+print(variance_report["raw_sample"])
+```
 
 A complete two-increment example is available in [notebooks/api_overview.ipynb](notebooks/api_overview.ipynb).
 

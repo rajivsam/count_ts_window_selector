@@ -14,6 +14,7 @@ from count_ts_window_selector import (
     HorizonRecommendationConfig,
     MicroWindowRecommendationConfig,
     RollingWindowConfig,
+    VarianceReportConfig,
     WindowSelectionConfig,
     build_daily_window_table,
     build_arrival_intensity_series,
@@ -21,9 +22,11 @@ from count_ts_window_selector import (
     evaluate_horizon,
     extract_horizon,
     filter_candidate_windows,
+    fit_window_count_model,
     recommend_optimal_horizon,
     recommend_optimal_micro_window,
     rank_accepted_windows,
+    report_window_variance,
     roll_macro_window,
     save_tseda_arrival_intensity_series,
     select_active_window,
@@ -55,6 +58,80 @@ def test_select_time_window_processes_candidate_windows() -> None:
     assert isinstance(results, list)
     assert results
     assert all({"window_size", "fano_factor", "fano_lower", "fano_upper"}.issubset(result) for result in results)
+
+
+def test_report_window_variance_includes_exact_and_conservative_tail_corrections() -> None:
+    report = report_window_variance(
+        [1, 2, 20, 21, 80],
+        fitted_means=[2, 2, 20, 20, 50],
+        model_family="negative_binomial",
+    )
+
+    decomposition = report["finite_sample_decomposition"]
+    assert decomposition["tail_observation_count"] == 1
+    assert decomposition["exact_tail_correction"] >= 0
+    assert (
+        decomposition["conservative_tail_correction"]
+        >= decomposition["exact_tail_correction"]
+    )
+    assert (
+        decomposition["conservative_tail_corrected_bound"]
+        >= decomposition["tight_tail_corrected_bound"]
+    )
+    assert decomposition["population_bound_status"] == "unidentified"
+
+
+def test_report_window_variance_accepts_explicit_population_tail_assumptions() -> None:
+    report = report_window_variance(
+        [2, 3, 12, 14, 90],
+        fitted_means=[3, 3, 12, 12, 55],
+        config=VarianceReportConfig(
+            population_tail_upper_bound=0.02,
+            population_tail_second_moment_upper_bound=5000.0,
+        ),
+    )
+
+    decomposition = report["finite_sample_decomposition"]
+    assert decomposition["population_bound_status"] == "conservative_assumption_supplied"
+    assert decomposition["population_bound"] is not None
+
+
+def test_report_window_variance_bootstraps_complete_observation_days() -> None:
+    observation_ids = [
+        f"2024-01-{day:02d}:{window}"
+        for day in range(1, 7)
+        for window in range(4)
+    ]
+    report = report_window_variance(
+        [2, 30, 1, 50] * 6,
+        fitted_means=[2, 5, 1, 8] * 6,
+        observation_ids=observation_ids,
+        model_family="negative_binomial",
+        config=VarianceReportConfig(bootstrap_replicates=20),
+    )
+
+    uncertainty = report["uncertainty"]
+    assert uncertainty["bootstrap_method"] == "complete_observation_day"
+    assert uncertainty["bootstrap_status"] == "computed"
+    assert uncertainty["bootstrap_replicates_completed"] > 0
+    assert len(uncertainty["alpha_interval"]) == 2
+    assert len(uncertainty["tight_bound_interval"]) == 2
+
+
+def test_report_window_variance_accepts_source_data_and_h_w_identity() -> None:
+    report = report_window_variance(
+        data=DATA_FILE,
+        active_window=("08:00", "20:00"),
+        start_date="2024-01-07",
+        horizon_window="7 days",
+        window_size=1,
+        selection_config=WindowSelectionConfig(min_windows=2),
+    )
+
+    assert report["window_identity"]["macro_window"] == "7 days, 0:00:00"
+    assert report["window_identity"]["micro_window"] == 1
+    assert report["raw_sample"]["sample_size"] == 84
+    assert report["finite_sample_decomposition"] is None
 
 
 def test_daily_window_table_uses_full_days_only_and_writes_csv(tmp_path: Path) -> None:
@@ -748,6 +825,83 @@ def test_rolling_macro_window_accepts_configurable_step() -> None:
         "2024-01-09",
     ]
     assert all(item["roll_step_days"] == 2.0 for item in increments)
+
+
+def test_rolling_macro_window_falls_back_to_negative_binomial_model() -> None:
+    import numpy as np
+
+    rng = np.random.default_rng(4)
+    records = []
+    for day in range(10):
+        mean = 30 + 5 * np.sin(day / 2)
+        size = 1.2
+        probability = size / (size + mean)
+        daily_counts = rng.negative_binomial(size, probability, size=8)
+        for hour, count in enumerate(daily_counts):
+            records.append(
+                {
+                    "timestamp": datetime(2024, 1, day + 1, hour),
+                    "count": int(count),
+                }
+            )
+    records.append(
+        {
+            "timestamp": datetime(2024, 1, 10, 23, 59, 59, 999999),
+            "count": 0,
+        }
+    )
+
+    increments = roll_macro_window(
+        records,
+        [1],
+        active_window=("00:00", "08:00"),
+        start_date="2024-01-01",
+        macro_window="10 days",
+        count_column="count",
+        config=WindowSelectionConfig(
+            min_event_rate=0.1,
+            max_zero_window_proportion=0.5,
+            min_windows=10,
+        ),
+        rolling_config=RollingWindowConfig(max_increments=1),
+    )
+
+    increment = increments[0]
+    assert increment["status"] == "recommended"
+    assert increment["model_family"] == "negative_binomial"
+    assert increment["model_result"]["markov_order"] in {0, 1, 2}
+    assert increment["variance_report"]["finite_sample_decomposition"] is not None
+    assert increment["candidate_pairs"][0]["model_family"] == "negative_binomial"
+
+
+def test_fit_window_count_model_reports_conditional_poisson_branch() -> None:
+    import numpy as np
+
+    rng = np.random.default_rng(4)
+    daily_counts = []
+    for day in range(8):
+        level = 20 + 10 * day
+        daily_counts.append(
+            rng.poisson(level, size=4) + np.array([0, 0, 15, 30])
+        )
+
+    result = fit_window_count_model(daily_counts, window_size=1)
+
+    assert result["status"] == "recommended"
+    assert result["model_family"] == "poisson"
+    assert result["diagnostics"]["residual_dispersion_direction"] == "equidispersed"
+
+
+def test_fit_window_count_model_reports_underdispersion() -> None:
+    result = fit_window_count_model(
+        [[10, 10, 10, 10] for _ in range(8)],
+        window_size=1,
+    )
+
+    assert result["status"] == "rejected"
+    assert result["model_family"] == "underdispersed"
+    assert result["rejection_codes"] == ["underdispersed_residuals"]
+    assert result["diagnostics"]["residual_dispersion_direction"] == "underdispersed"
 
 
 def test_rolling_macro_window_reports_no_micro_recommendation() -> None:
