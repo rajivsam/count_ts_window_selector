@@ -116,6 +116,7 @@ class WindowSelectionConfig:
     max_zero_window_proportion: float = 0.1
     min_windows: int = 30
     confidence_level: float = 0.90
+    max_fano_factor: float | None = None
 
     def __post_init__(self) -> None:
         if self.min_event_rate <= 0:
@@ -126,6 +127,10 @@ class WindowSelectionConfig:
             raise ValueError("min_windows must be positive.")
         if not 0.0 < self.confidence_level < 1.0:
             raise ValueError("confidence_level must be between 0 and 1.")
+        if self.max_fano_factor is not None and (
+            not np.isfinite(self.max_fano_factor) or self.max_fano_factor <= 0
+        ):
+            raise ValueError("max_fano_factor must be a positive finite value or None.")
 
 
 @dataclass(frozen=True)
@@ -439,6 +444,70 @@ def compute_stratified_fano_factor(
         "dispersion_direction": direction,
         "slot_means": slot_means.tolist(),
     }
+
+
+def _retain_fano_screen_candidates(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    max_fano_factor: float | None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Apply the per-horizon equidispersion-first stratified-Fano screen."""
+
+    audited = [dict(candidate) for candidate in candidates]
+    eligible: list[dict[str, Any]] = []
+    for candidate in audited:
+        fano_value = float(candidate["stratified_fano_factor"])
+        candidate["screen_eligible"] = (
+            max_fano_factor is None or fano_value <= max_fano_factor
+        )
+        candidate["screen_retained"] = False
+        candidate["w_selection_method"] = None
+        if candidate["screen_eligible"]:
+            eligible.append(candidate)
+
+    equidispersed = [
+        candidate
+        for candidate in eligible
+        if candidate["dispersion_direction"] == "equidispersed"
+    ]
+    if equidispersed:
+        retained = equidispersed
+        selection_method = "equidispersion"
+    elif eligible:
+        underdispersed = [
+            candidate
+            for candidate in eligible
+            if candidate["dispersion_direction"] == "underdispersed"
+            and float(candidate["stratified_fano_factor"]) > 0
+        ]
+        if underdispersed:
+            fallback = min(
+                underdispersed,
+                key=lambda candidate: (
+                    abs(float(candidate["stratified_fano_factor"]) - 1.0),
+                    int(candidate["window_size"]),
+                ),
+            )
+        else:
+            fallback = min(
+                eligible,
+                key=lambda candidate: (
+                    float(candidate["stratified_fano_factor"]),
+                    int(candidate["window_size"]),
+                ),
+            )
+        retained = [fallback]
+        selection_method = "minimum F(H,W)"
+    else:
+        retained = []
+        selection_method = None
+
+    retained_ids = {id(candidate) for candidate in retained}
+    for candidate in audited:
+        if id(candidate) in retained_ids:
+            candidate["screen_retained"] = True
+            candidate["w_selection_method"] = selection_method
+    return retained, selection_method
 
 
 def report_window_variance(
@@ -2178,6 +2247,7 @@ def evaluate_horizon(
     valid_candidates: list[int] = []
     rejected_candidates: list[dict[str, Any]] = []
     candidate_aggregates: dict[int, np.ndarray] = {}
+    candidate_daily_aggregates: dict[int, np.ndarray] = {}
     for candidate in sorted(set(requested_candidates)):
         windows_per_day = slots_per_day // candidate
         total_windows = windows_per_day * int(horizon["complete_day_count"])
@@ -2218,6 +2288,9 @@ def evaluate_horizon(
         aggregated = np.concatenate(aggregated_by_day)
         valid_candidates.append(candidate)
         candidate_aggregates[candidate] = aggregated
+        candidate_daily_aggregates[candidate] = np.asarray(
+            aggregated_by_day, dtype=float
+        )
 
     if not valid_candidates:
         raise CandidateWindowError(
@@ -2228,14 +2301,28 @@ def evaluate_horizon(
     candidates: list[dict[str, Any]] = []
     for window_size in valid_candidates:
         aggregated = candidate_aggregates[window_size]
-        fano = compute_fano_factor(aggregated)
-        interval = compute_fano_confidence_interval(
+        marginal_fano = compute_fano_factor(aggregated)
+        marginal_interval = compute_fano_confidence_interval(
             aggregated,
             confidence_level=config.confidence_level,
         )
-        lower = float(interval["fano_lower"])
-        upper = float(interval["fano_upper"])
-        fano_value = float(fano["fano_factor"])
+        try:
+            stratified = compute_stratified_fano_factor(
+                candidate_daily_aggregates[window_size],
+                confidence_level=config.confidence_level,
+            )
+        except ValueError as exc:
+            rejected_candidates.append(
+                {
+                    "window_size": window_size,
+                    "reason": "stratified_fano_unavailable",
+                    "error": str(exc),
+                }
+            )
+            continue
+        lower = float(stratified["fano_lower"])
+        upper = float(stratified["fano_upper"])
+        fano_value = float(stratified["stratified_fano_factor"])
         labels = []
         for index in range(slots_per_day // window_size):
             label_start = datetime.combine(date.min, active_start) + timedelta(
@@ -2251,25 +2338,56 @@ def evaluate_horizon(
                 "complete_windows_per_day": slots_per_day // window_size,
                 "remainder_base_intervals_per_day": slots_per_day % window_size,
                 "time_period_labels": labels,
-                "mean_count": float(fano["mean_count"]),
-                "sample_variance": float(fano["variance"]),
-                "variance": float(fano["variance"]),
+                "mean_count": float(marginal_fano["mean_count"]),
+                "sample_variance": float(marginal_fano["variance"]),
+                "variance": float(marginal_fano["variance"]),
                 "fano_factor": fano_value,
+                "stratified_fano_factor": fano_value,
+                "marginal_fano_factor": float(marginal_fano["fano_factor"]),
+                "marginal_fano_lower": float(
+                    marginal_interval["fano_lower"]
+                ),
+                "marginal_fano_upper": float(
+                    marginal_interval["fano_upper"]
+                ),
                 "fano_lower": lower,
                 "fano_upper": upper,
                 "confidence_band_width": upper - lower,
                 "confidence_level": config.confidence_level,
-                "dispersion_direction": (
-                    "equidispersed"
-                    if lower <= fano_value <= upper
-                    else "overdispersed" if fano_value > upper else "underdispersed"
-                ),
+                "dispersion_direction": str(stratified["dispersion_direction"]),
                 "accepted": lower <= fano_value <= upper,
+                "degrees_of_freedom": int(stratified["degrees_of_freedom"]),
             }
         )
 
+    retained_candidates, w_selection_method = _retain_fano_screen_candidates(
+        candidates,
+        max_fano_factor=config.max_fano_factor,
+    )
+    retained_by_width = {
+        int(candidate["window_size"]): candidate for candidate in retained_candidates
+    }
+    candidates_with_screen = []
+    for candidate in candidates:
+        candidate = retained_by_width.get(
+            int(candidate["window_size"]),
+            candidate,
+        )
+        candidate.setdefault(
+            "screen_eligible",
+            config.max_fano_factor is None
+            or float(candidate["stratified_fano_factor"])
+            <= config.max_fano_factor,
+        )
+        candidate.setdefault("screen_retained", False)
+        candidate.setdefault("w_selection_method", None)
+        candidates_with_screen.append(candidate)
+    candidates = candidates_with_screen
     accepted_candidates = [candidate for candidate in candidates if candidate["accepted"]]
-    ranked_candidates = rank_accepted_windows(accepted_candidates)
+    retained_candidates = [
+        candidate for candidate in candidates if candidate["screen_retained"]
+    ]
+    ranked_candidates = rank_accepted_windows(retained_candidates)
     diagnostics: dict[str, Any] = {"global_non_stationarity_suspected": False}
     if (
         horizon["evaluation_mode"] == "full_available_range"
@@ -2298,9 +2416,13 @@ def evaluate_horizon(
         "valid_candidate_windows": valid_candidates,
         "rejected_candidate_windows": rejected_candidates,
         "accepted_windows": accepted_candidates,
+        "retained_windows": retained_candidates,
         "ranked_accepted_windows": ranked_candidates,
         "selected_window": ranked_candidates[0] if ranked_candidates else None,
         "poisson_compatible_window_found": bool(accepted_candidates),
+        "admissible_window_found": bool(retained_candidates),
+        "w_selection_method": w_selection_method,
+        "max_fano_factor": config.max_fano_factor,
         "diagnostics": diagnostics,
     }
 
@@ -2961,7 +3083,7 @@ def recommend_optimal_micro_window(
     *,
     config: MicroWindowRecommendationConfig | None = None,
 ) -> dict[str, Any]:
-    """Rank pooled Fano candidates within one concrete selected H* block."""
+    """Recommend a retained stratified-Fano candidate within one concrete H block."""
 
     if config is None:
         config = MicroWindowRecommendationConfig()
@@ -2995,11 +3117,14 @@ def recommend_optimal_micro_window(
         candidate["complete_windows_per_day"] = slots_per_day // width
         candidate["remainder_base_intervals_per_day"] = slots_per_day % width
         failures = []
-        if not bool(candidate.get("accepted")):
+        retained = bool(candidate.get("screen_retained", candidate.get("accepted")))
+        if not retained:
             failures.append(
                 {
                     "gate": "pooled_fano_acceptance",
-                    "observed": candidate["fano_factor"],
+                    "observed": candidate.get(
+                        "stratified_fano_factor", candidate["fano_factor"]
+                    ),
                     "required": [candidate["fano_lower"], candidate["fano_upper"]],
                 }
             )
@@ -3040,9 +3165,21 @@ def recommend_optimal_micro_window(
         ),
     )
     selected_metrics, selected_audit = ranked[0]
-    selected_audit.update({"outcome": "selected", "stage": "pooled_fano_tie_break", "failures": []})
+    selected_audit.update(
+        {
+            "outcome": "selected",
+            "stage": "pooled_fano_tie_break",
+            "failures": [],
+        }
+    )
     for _, audit_entry in ranked[1:]:
-        audit_entry.update({"outcome": "runner_up", "stage": "pooled_fano_tie_break", "failures": []})
+        audit_entry.update(
+            {
+                "outcome": "runner_up",
+                "stage": "pooled_fano_tie_break",
+                "failures": [],
+            }
+        )
 
     return {
         "recommended_macro_window": recommended_macro_window,
@@ -3057,6 +3194,7 @@ def recommend_optimal_micro_window(
             "daily_batch_count": daily_count,
             "pooled_observation_count": int(selected_metrics["number_of_windows"]),
             "minimum_absolute_fano_deviation": minimum_deviation,
+            "w_selection_method": selected_metrics.get("w_selection_method"),
         },
     }
 
@@ -3180,6 +3318,29 @@ def roll_macro_window(
             model_audit: list[dict[str, Any]] = []
             for candidate in block["candidate_windows"]:
                 width = int(candidate["window_size"])
+                if not bool(candidate.get("screen_retained")):
+                    model_audit.append(
+                        {
+                            "window_size": width,
+                            "stratified_fano": {
+                                "stratified_fano_factor": candidate[
+                                    "stratified_fano_factor"
+                                ],
+                                "fano_lower": candidate["fano_lower"],
+                                "fano_upper": candidate["fano_upper"],
+                                "dispersion_direction": candidate[
+                                    "dispersion_direction"
+                                ],
+                            },
+                            "screen_eligible": candidate["screen_eligible"],
+                            "screen_retained": False,
+                            "w_selection_method": None,
+                            "status": "not_retained",
+                            "model_family": None,
+                            "rejection_codes": ["fano_screen_not_retained"],
+                        }
+                    )
+                    continue
                 aggregated_matrix = []
                 windows_per_day = int(block["active_slots_per_day"]) // width
                 for day_counts in block["daily_counts"]:
@@ -3197,11 +3358,16 @@ def roll_macro_window(
                 )
                 audit_entry = {
                     "window_size": width,
-                    "raw_fano_factor": float(candidate["fano_factor"]),
-                    "raw_fano_lower": float(candidate["fano_lower"]),
-                    "raw_fano_upper": float(candidate["fano_upper"]),
+                    "raw_fano_factor": float(
+                        candidate["marginal_fano_factor"]
+                    ),
+                    "raw_fano_lower": float(candidate["marginal_fano_lower"]),
+                    "raw_fano_upper": float(candidate["marginal_fano_upper"]),
                     "stratified_fano": stratified,
                     "raw_dispersion_direction": stratified["dispersion_direction"],
+                    "screen_eligible": candidate["screen_eligible"],
+                    "screen_retained": True,
+                    "w_selection_method": candidate["w_selection_method"],
                     "status": fitted.get("status"),
                     "model_family": fitted.get("model_family"),
                     "rejection_codes": fitted.get("rejection_codes", []),
@@ -3229,6 +3395,7 @@ def roll_macro_window(
                         "model_result": fitted,
                         "variance_report": fitted["variance_report"],
                         "validation_log_score": validation_log_score,
+                        "w_selection_method": candidate["w_selection_method"],
                     }
                     fitted_candidates.append(pair)
             if not fitted_candidates:
@@ -3246,13 +3413,14 @@ def roll_macro_window(
                 fitted_candidates,
                 key=lambda pair: int(pair["recommended_window"]),
             )
-            candidate_pairs.append(horizon_selected)
+            candidate_pairs.extend(fitted_candidates)
             candidate_audit.append(
                 {
                     "macro_window": str(horizon),
                     "outcome": "qualified",
                     "recommended_window": horizon_selected["recommended_window"],
                     "model_family": horizon_selected["model_family"],
+                    "w_selection_method": horizon_selected["w_selection_method"],
                     "model_audit": model_audit,
                 }
             )
@@ -3331,6 +3499,7 @@ def roll_macro_window(
                     "roll_step": str(step),
                     "roll_step_days": step_days,
                     "recommended_window": width,
+                    "w_selection_method": selected_pair["w_selection_method"],
                     "micro_recommendation": selected_pair["micro_recommendation"],
                     "model_family": selected_pair["model_family"],
                     "model_result": selected_pair["model_result"],
@@ -3353,6 +3522,7 @@ def roll_macro_window(
                     "roll_step": str(step),
                     "roll_step_days": step_days,
                     "recommended_window": None,
+                    "w_selection_method": None,
                     "micro_recommendation": None,
                     "model_family": None,
                     "model_result": None,

@@ -64,9 +64,10 @@ This project will provide a modular and reproducible method for:
 4. Accepting a user-approved active window as an explicit input to selection.
 5. Screening active intervals for sparsity and zero inflation.
 6. Evaluating candidate `(H, W)` pairs at each rolling start date.
-7. Selecting the narrowest W whose Fano estimate is inside its configured confidence interval, then applying an explicit H tie-break.
-8. Repeating the full pair search after each configurable roll step.
-9. Exporting active-window-based daily tables and TSEDA-style intensity series for each selected increment pair.
+7. Per H, retaining all widths whose slot-stratified Fano estimate is inside the configured confidence interval. If none is equidispersed, retain the eligible minimum-F(H,W) width (the closest underdispersed width to 1 when underdispersion is present), then compare retained pairs and apply an explicit H tie-break.
+8. Reporting whether the retained W was selected by equidispersion or the minimum-F(H,W) fallback.
+9. Repeating the full pair search after each configurable roll step.
+10. Exporting active-window-based daily tables and TSEDA-style intensity series for each selected increment pair.
 
 ## Architectural Principles
 

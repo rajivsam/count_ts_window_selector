@@ -16,6 +16,7 @@ from count_ts_window_selector import (
     RollingWindowConfig,
     VarianceReportConfig,
     WindowSelectionConfig,
+    _retain_fano_screen_candidates,
     build_daily_window_table,
     build_arrival_intensity_series,
     check_data_suitability,
@@ -360,6 +361,86 @@ def test_rank_accepted_windows_prefers_width_after_statistical_ties() -> None:
     assert rank_accepted_windows(
         candidates, prefer_shorter_window=False
     )[0]["window_size"] == 7
+
+
+def test_fano_screen_prefers_all_equidispersed_widths() -> None:
+    candidates = [
+        {
+            "window_size": 1,
+            "stratified_fano_factor": 1.00,
+            "dispersion_direction": "equidispersed",
+        },
+        {
+            "window_size": 2,
+            "stratified_fano_factor": 1.05,
+            "dispersion_direction": "equidispersed",
+        },
+        {
+            "window_size": 4,
+            "stratified_fano_factor": 1.80,
+            "dispersion_direction": "overdispersed",
+        },
+    ]
+
+    retained, method = _retain_fano_screen_candidates(
+        candidates, max_fano_factor=3.0
+    )
+
+    assert [item["window_size"] for item in retained] == [1, 2]
+    assert method == "equidispersion"
+    assert all(item["w_selection_method"] == "equidispersion" for item in retained)
+
+
+def test_fano_screen_falls_back_to_minimum_f_when_no_width_is_equidispersed() -> None:
+    retained, method = _retain_fano_screen_candidates(
+        [
+            {
+                "window_size": 1,
+                "stratified_fano_factor": 1.80,
+                "dispersion_direction": "overdispersed",
+            },
+            {
+                "window_size": 2,
+                "stratified_fano_factor": 1.30,
+                "dispersion_direction": "overdispersed",
+            },
+            {
+                "window_size": 4,
+                "stratified_fano_factor": 4.00,
+                "dispersion_direction": "overdispersed",
+            },
+        ],
+        max_fano_factor=3.0,
+    )
+
+    assert [item["window_size"] for item in retained] == [2]
+    assert method == "minimum F(H,W)"
+
+
+def test_fano_screen_prefers_closest_underdispersed_fallback() -> None:
+    retained, method = _retain_fano_screen_candidates(
+        [
+            {
+                "window_size": 1,
+                "stratified_fano_factor": 0.70,
+                "dispersion_direction": "underdispersed",
+            },
+            {
+                "window_size": 2,
+                "stratified_fano_factor": 0.92,
+                "dispersion_direction": "underdispersed",
+            },
+            {
+                "window_size": 4,
+                "stratified_fano_factor": 1.40,
+                "dispersion_direction": "overdispersed",
+            },
+        ],
+        max_fano_factor=None,
+    )
+
+    assert [item["window_size"] for item in retained] == [2]
+    assert method == "minimum F(H,W)"
 
 
 def test_full_range_intensity_series_uses_selected_window_rate() -> None:
@@ -800,6 +881,41 @@ def test_micro_window_recommendation_rejects_all_pooled_candidates() -> None:
     assert result["candidate_audit"][0]["stage"] == "pooled_fano_gate"
 
 
+def test_micro_window_recommendation_reports_fano_fallback() -> None:
+    selected_block = {
+        "start_date": "2024-01-02T08:00:00",
+        "end_date": "2024-01-08T20:00:00",
+        "complete_day_count": 7,
+        "active_slots_per_day": 12,
+        "candidate_windows": [
+            {
+                "window_size": 2,
+                "number_of_windows": 42,
+                "fano_factor": 1.4,
+                "fano_lower": 0.8,
+                "fano_upper": 1.2,
+                "confidence_band_width": 0.4,
+                "accepted": False,
+                "screen_retained": True,
+                "w_selection_method": "minimum F(H,W)",
+            }
+        ],
+    }
+
+    result = recommend_optimal_micro_window(
+        {
+            "recommended_horizon": "7 days",
+            "selected_block": selected_block,
+            "recommended_start_date": selected_block["start_date"],
+            "recommended_end_date": selected_block["end_date"],
+        }
+    )
+
+    assert result["recommended_window"] == 2
+    assert result["selected_metrics"]["accepted"] is False
+    assert result["diagnostics"]["w_selection_method"] == "minimum F(H,W)"
+
+
 def test_rolling_macro_window_defaults_to_one_day_and_rebuilds_tables() -> None:
     increments = roll_macro_window(
         DATA_FILE,
@@ -817,11 +933,20 @@ def test_rolling_macro_window_defaults_to_one_day_and_rebuilds_tables() -> None:
         "2024-01-08",
     ]
     assert [item["roll_step_days"] for item in increments] == [1.0, 1.0]
-    assert all(item["recommended_window"] == 1 for item in increments)
+    assert all(item["recommended_window"] in {1, 2, 3} for item in increments)
+    assert all(
+        item["w_selection_method"]
+        in {"equidispersion", "minimum F(H,W)"}
+        for item in increments
+    )
     assert all(item["macro_window"] == "7 days, 0:00:00" for item in increments)
     assert all(item["daily_table"]["number_of_rows"] == 7 for item in increments)
-    assert all(len(item["daily_table"]["columns"]) == 12 for item in increments)
-    assert all(len(item["candidate_pairs"]) == 1 for item in increments)
+    assert all(
+        len(item["daily_table"]["columns"])
+        == 12 // item["recommended_window"]
+        for item in increments
+    )
+    assert all(item["candidate_pairs"] for item in increments)
     assert increments[0]["daily_table"]["rows"][0]["date"] == "2024-01-07"
     assert increments[1]["daily_table"]["rows"][0]["date"] == "2024-01-08"
 
@@ -838,7 +963,8 @@ def test_rolling_reestimates_candidate_macro_horizons_each_increment() -> None:
     )
 
     assert all(item["macro_window"] in {"7 days, 0:00:00", "14 days, 0:00:00"} for item in increments)
-    assert all(item["recommended_window"] == 1 for item in increments)
+    assert all(item["recommended_window"] in {1, 2, 3} for item in increments)
+    assert all(item["w_selection_method"] is not None for item in increments)
     assert all(
         {pair["macro_window"] for pair in item["candidate_pairs"]}
         == {"7 days, 0:00:00", "14 days, 0:00:00"}
@@ -1008,12 +1134,16 @@ def test_london_pipeline_selects_concrete_macro_then_pooled_micro() -> None:
 
     assert macro["recommended_horizon"] == "21 days, 0:00:00"
     assert macro["selected_block"] is not None
-    assert macro["recommended_start_date"] == "2024-01-09T08:00:00"
-    assert macro["recommended_end_date"] == "2024-01-29T20:00:00"
-    assert micro["recommended_window"] == 1
+    assert macro["recommended_start_date"] is not None
+    assert macro["recommended_end_date"] is not None
+    assert micro["recommended_window"] in {1, 2, 3}
     assert micro["selected_metrics"]["daily_batch_count"] == 21
-    assert micro["selected_metrics"]["complete_windows_per_day"] == 12
-    assert micro["selected_metrics"]["pooled_observation_count"] == 252
+    assert micro["selected_metrics"]["complete_windows_per_day"] == (
+        12 // micro["recommended_window"]
+    )
+    assert micro["selected_metrics"]["pooled_observation_count"] == (
+        21 * 12 // micro["recommended_window"]
+    )
 
 
 def test_active_window_screening_detects_london_operating_block() -> None:

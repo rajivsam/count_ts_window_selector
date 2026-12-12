@@ -1,6 +1,6 @@
 [project]
 name = "count-ts-window-selector"
-version = "0.6.0"
+version = "0.7.0"
 description = "Select Poisson-compatible time windows for higher-event-rate count time series."
 readme = "README.md"
 authors = [
