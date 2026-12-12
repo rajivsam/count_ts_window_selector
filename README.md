@@ -10,7 +10,7 @@ The primary API re-estimates a macro horizon `H`, micro-window `W`, and model fa
 2. Build complete zero-filled hourly counts inside that window.
 3. Reset micro-window partitions and same-day autoregressive history at each active-period boundary.
 4. Retain equidispersed candidates through the Poisson Fano branch.
-5. For rejected overdispersed candidates, fit a transformed-count Gaussian process with same-day Markov lag features and estimate NB dispersion.
+5. Fit GPy Poisson-Laplace Gaussian-process candidates with same-day Markov lag features; route residual overdispersion to the moment-based NB fallback.
 6. Report underdispersion explicitly instead of forcing an NB fit.
 7. Select the narrowest model-valid `W`, then apply the configured H tie-break.
 8. Return the model family, GP/AR diagnostics, direct sample variance, NB estimate, tail-corrected bounds, and daily table.
@@ -106,7 +106,7 @@ For detailed, executable Seattle and Olist examples, including the package-nativ
 
 ## Standalone GP/AR Count Model
 
-`fit_window_count_model` fits the transformed-count GP and same-day autoregressive representation for one set of daily active-window counts. It selects the Markov order on held-out complete days and classifies residual dispersion:
+`fit_window_count_model` fits the GPy Poisson-Laplace GP and same-day autoregressive representation for one set of daily active-window counts. It selects the Markov order on held-out complete days and classifies residual dispersion:
 
 ```python
 from count_ts_window_selector import CountModelConfig, fit_window_count_model

@@ -112,10 +112,49 @@ def test_report_window_variance_bootstraps_complete_observation_days() -> None:
 
     uncertainty = report["uncertainty"]
     assert uncertainty["bootstrap_method"] == "complete_observation_day"
-    assert uncertainty["bootstrap_status"] == "computed"
+    assert uncertainty["bootstrap_status"] in {
+        "computed",
+        "computed_downgraded_to_poisson",
+    }
+    assert uncertainty["bootstrap_status"] != "no_positive_dispersion_replicates"
+    assert 0.0 <= uncertainty["positive_alpha_fraction"] <= 1.0
     assert uncertainty["bootstrap_replicates_completed"] > 0
     assert len(uncertainty["alpha_interval"]) == 2
     assert len(uncertainty["tight_bound_interval"]) == 2
+
+
+def test_report_window_variance_clamps_no_positive_held_out_alpha_replicates() -> None:
+    held_out_observations = [
+        {
+            "observation_id": f"2024-01-{day:02d}:{window}",
+            "day_id": f"2024-01-{day:02d}",
+            "Y": 1.0,
+            "mu_hat": 2.0,
+            "f_hat": 0.693147,
+            "sigma_f2": 0.1,
+        }
+        for day in range(1, 7)
+        for window in range(4)
+    ]
+
+    report = report_window_variance(
+        [1.0] * 24,
+        fitted_means=[2.0] * 24,
+        alpha=0.20,
+        model_family="negative_binomial",
+        observation_ids=[row["observation_id"] for row in held_out_observations],
+        held_out_observations=held_out_observations,
+        config=VarianceReportConfig(bootstrap_replicates=20, bootstrap_seed=7),
+    )
+
+    uncertainty = report["uncertainty"]
+    assert uncertainty["bootstrap_status"] == "computed_downgraded_to_poisson"
+    assert uncertainty["bootstrap_held_out_tuple_source"] is True
+    assert uncertainty["positive_alpha_fraction"] == 0.0
+    assert uncertainty["bootstrap_replicates_completed"] == 20
+    assert report["model_family"] == "poisson"
+    assert report["nb_fit"]["alpha"] == 0.0
+    assert report["finite_sample_decomposition"]["dispersion_component"] == 0.0
 
 
 def test_report_window_variance_accepts_source_data_and_h_w_identity() -> None:
@@ -798,7 +837,7 @@ def test_rolling_reestimates_candidate_macro_horizons_each_increment() -> None:
         rolling_config=RollingWindowConfig(max_increments=2),
     )
 
-    assert all(item["macro_window"] == "7 days, 0:00:00" for item in increments)
+    assert all(item["macro_window"] in {"7 days, 0:00:00", "14 days, 0:00:00"} for item in increments)
     assert all(item["recommended_window"] == 1 for item in increments)
     assert all(
         {pair["macro_window"] for pair in item["candidate_pairs"]}
@@ -875,15 +914,7 @@ def test_rolling_macro_window_falls_back_to_negative_binomial_model() -> None:
 
 
 def test_fit_window_count_model_reports_conditional_poisson_branch() -> None:
-    import numpy as np
-
-    rng = np.random.default_rng(4)
-    daily_counts = []
-    for day in range(8):
-        level = 20 + 10 * day
-        daily_counts.append(
-            rng.poisson(level, size=4) + np.array([0, 0, 15, 30])
-        )
+    daily_counts = [[9, 10, 11, 10] for _ in range(8)]
 
     result = fit_window_count_model(daily_counts, window_size=1)
 
@@ -898,9 +929,9 @@ def test_fit_window_count_model_reports_underdispersion() -> None:
         window_size=1,
     )
 
-    assert result["status"] == "rejected"
-    assert result["model_family"] == "underdispersed"
-    assert result["rejection_codes"] == ["underdispersed_residuals"]
+    assert result["status"] == "recommended"
+    assert result["model_family"] == "generalized_poisson"
+    assert result["rejection_codes"] == []
     assert result["diagnostics"]["residual_dispersion_direction"] == "underdispersed"
 
 

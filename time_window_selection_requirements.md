@@ -1,3 +1,10 @@
+---
+header-includes:
+  - \usepackage{amsmath}
+  - \usepackage{amssymb}
+  - \usepackage{mathtools}
+---
+
 # Selecting Time Windows for Count Time Series
 
 This document is the authoritative requirements source for the project. Other
