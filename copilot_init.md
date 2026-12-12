@@ -9,23 +9,25 @@ For every rolling increment:
 2. Evaluate every user-supplied candidate macro horizon `H` and micro-window `W` independently.
 3. Reset micro-windows and same-day autoregressive history at each active-period boundary.
 4. Apply active-window, event-rate, zero-proportion, alignment, boundary, and coverage gates before modeling.
-5. Fit every passing candidate with a GPy Poisson/Laplace GP and same-day Markov lag features.
-6. Screen raw pooling dispersion with the slot-stratified Fano statistic, isolating within-day shape from between-day drift.
-7. Classify held-out-day residual dispersion as equidispersed, overdispersed, or underdispersed.
-8. Route equidispersion to Poisson, overdispersion to moment-estimated NB, and underdispersion to Generalized Poisson GP1.
-9. Select the 1-SE base-grid Logarithmic-Score optimum: narrowest model-valid `W`, then shortest supporting `H`.
-10. Return the daily representation, model-family result, GP/AR diagnostics, and variance report.
-11. Advance by `roll_step` and refit H, W, Markov order, GP parameters, and dispersion independently.
+5. Screen valid W candidates per H with the slot-stratified Fano statistic, isolating deterministic within-day shape from between-day drift and excess local dispersion.
+6. Retain all equidispersed widths in `W_eq(H)`. If `W_eq(H)` is empty, filter by `F_cond <= max_fano_factor` and retain one fallback: minimum `F_cond`, or minimum `abs(F_cond - 1)` among positive underdispersed candidates.
+7. Fit only retained candidates with a GPy Poisson/Laplace GP and same-day Markov lag features.
+8. Classify held-out-day residual dispersion as equidispersed, overdispersed, or underdispersed.
+9. Route equidispersion to Poisson, overdispersion to moment-estimated NB, and underdispersion to Generalized Poisson GP1.
+10. Select the 1-SE base-grid Logarithmic-Score optimum: narrowest model-valid retained `W`, then shortest supporting `H`.
+11. Return the daily representation, W selection method, model-family result, GP/AR diagnostics, and variance report.
+12. Advance by `roll_step` and refit H, W, Markov order, GP parameters, and dispersion independently.
 
-A previous increment's H, W, model family, GP, Markov order, or dispersion estimate is never carried forward as authority. Stratified Fano acceptance is not proof of a homogeneous Poisson point process or independent increments. The implementation uses GPy with a Poisson likelihood and Laplace latent-function inference; NB remains an operational moment-based dispersion fallback rather than exact GPy NB likelihood inference. GP1 is the operational underdispersion likelihood. Mutual-information order selection and exact count-likelihood NB/GP1 fitting remain planned extensions.
+A previous increment's H, W, model family, GP, Markov order, or dispersion estimate is never carried forward as authority. Stratified Fano acceptance is not proof of a homogeneous Poisson point process or independent increments. Discretization is computationally necessary for routine stateless refitting and operationally native to scheduling blocks; H and W are therefore governed as a count-process variance-bounding problem, not treated as fixed preprocessing.
+
+The implementation uses the GPy Poisson/Laplace GP as a consistent quasi-likelihood estimator of the conditional mean curve. NB remains an operational moment-based residual dispersion fallback rather than exact GPy NB likelihood inference; GP1 is the operational underdispersion likelihood. Held-out `phi_hat_P` and `alpha_hat` must be estimated only on out-of-fold validation days so pre-GP Fano screening cannot introduce optimism into predictive intervals. Mutual-information order selection and exact count-likelihood NB/GP1 fitting remain planned extensions.
 
 The core package is `count_ts_window_selector`, defined in `src/count_ts_window_selector/__init__.py` and `src/count_ts_window_selector/__main__.py`. The design distinguishes package-level model validation from optional client-side residual/error profiling; the package must expose fit artifacts so clients can profile residuals independently.
 
 ## Repository layout
 - `src/count_ts_window_selector/` — package implementation
 - `data/` — normalized timestamp datasets and generated operational data
-- `documentation/count_data_modeling_design.md` — sole authoritative statistical and software design
-- `documentation/consolidated_doc.md` — publication-oriented consolidated JRSS-C manuscript; use the 2.0 overview and Figures 1–2 before detailed methodology subsections
+- `documentation/consolidated_doc.md` — publication-oriented consolidated manuscript and current active design narrative; use Section 2.0 and Figures 1–2 before detailed methodology subsections
 - `documentation/diagrams/fig1_pipeline_schematic.pdf/.tex` — pipeline schematic
 - `documentation/diagrams/fig2_temporal_mechanics.pdf/.tex/.svg` — rolling, cross-validation, and lag-reset schematic
 - `documentation/introduction.md` — manuscript Section 1 introduction draft
@@ -36,10 +38,11 @@ The core package is `count_ts_window_selector`, defined in `src/count_ts_window_
 - `documentation/paper_plan.md` — manuscript outline and section plan
 - `documentation/` is intentionally ignored by Git; keep manuscript and design files local unless repository policy is deliberately changed
 - `README.md` — public API and usage overview
-- `time_window_selection_requirements.md` — legacy requirements; migrate contradictions to the unified design rather than treating them as newer authority
+- `time_window_selection_requirements.md` — tracked requirements summary; preserve alignment with the implemented per-H Fano fallback and `w_selection_method` reporting
 - `notebooks/retail_download.ipynb` — Olist download/normalization only
 - `notebooks/seattle_library_download.ipynb` — Seattle physical-checkout download/normalization only
-- `notebooks/api_overview.ipynb` — shared active-window and rolling analysis for Seattle and Olist; illustrates two increments and the largest model-valid W
+- `notebooks/rolling_evaluation_example.ipynb` — executed three-dataset, two-increment rolling evidence and W-selection reporting
+- `notebooks/api_overview.ipynb` — shared active-window and rolling analysis for Seattle and Olist
 - `pyproject.toml` — package dependencies, including GPy, NumPy, and scipy
 - `uv.lock` — resolved dependency lock
 - `tests/test_requirements.py` — focused requirement, rolling, GP/AR, NB/GP1, bootstrap, and variance-report tests
@@ -96,6 +99,7 @@ config = WindowSelectionConfig(
     max_zero_window_proportion=0.1,
     min_windows=30,
     confidence_level=0.90,
+    max_fano_factor=None,
 )
 
 results = select_time_window(series, [1, 2, 3, 4, 6, 8, 12, 24], config=config)
@@ -138,16 +142,16 @@ increments = roll_macro_window(
 Each increment contains:
 
 - `macro_window`, `macro_start_date`, and `macro_end_date`;
-- `recommended_window` and `micro_recommendation`;
+- `recommended_window`, `micro_recommendation`, and `w_selection_method` (`equidispersion` or `minimum F(H,W)`);
 - `model_family`: `poisson`, `negative_binomial`, or `generalized_poisson`;
 - `model_result`: Markov order, GP diagnostics, fitted means, and rejection codes;
 - `variance_report`: raw sample variance plus Poisson/NB/GP1 model-adjusted dispersion, four-component variance, and complete-day bootstrap fields;
-- `candidate_audit` for every candidate H and W model branch;
+- `candidate_audit` for every candidate H and W, including screen eligibility, retention, and W selection method;
 - `candidate_pairs` for every model-valid `(H, W)`;
 - `daily_table`, or `None` only when no model-valid pair remains;
 - `status`, either `recommended` or `no_reliable_pair`.
 
-`candidate_horizons` and `candidate_windows` remain user-supplied. The native rolling API applies 1-SE base-grid LogS selection, then chooses the narrowest valid W and shortest supporting H. `notebooks/api_overview.ipynb` separately illustrates selecting the largest valid W without changing package policy.
+`candidate_horizons` and `candidate_windows` remain user-supplied. For each H, `evaluate_horizon` exposes `retained_windows`, `admissible_window_found`, and `w_selection_method`; `candidate_windows` retains the full audit. The native rolling API fits retained widths only, applies 1-SE base-grid LogS selection across all model-valid retained pairs, then chooses the narrowest valid W and shortest supporting H. `max_fano_factor=None` disables the optional severe-drift ceiling; when supplied, it must be positive and finite.
 
 For one concrete H/W block, use `report_window_variance` with either prepared W counts or source data:
 
@@ -182,10 +186,14 @@ report = report_window_variance(
 - active intervals are separate by date; micro-windows and autoregressive histories reset at each active-period start
 - `boundary_policy="error"` is the default; incomplete horizons are not silently evaluated
 - active-slot selection requires 80% non-zero-day support by default; the proposed active window must have no more than 10% zero slots
+- hold an approved active window fixed within a stationary operating season for auditability; rerun `select_active_window` if trailing outside-window leakage exceeds the governance threshold (for example 5%) or operating hours change
 - suitability is evaluated before W coverage, Fano analysis, or GP fitting
 - base-resolution grids include explicit zero-count intervals
 - every `(H, W)` pair is evaluated independently at each increment
+- per H, retain all equidispersed W candidates; if none exists, retain exactly one eligible minimum-`F(H,W)` fallback
+- underdispersed fallback minimizes `abs(F_cond - 1)` among positive candidates; otherwise fallback minimizes `F_cond`
 - slot-stratified Fano and held-out Pearson dispersion are separate diagnostics
+- minimizing stratified Fano rather than raw sample variance avoids aggregation-scaling bias across W and removes deterministic diurnal peak shape from the screen
 - equidispersed residuals continue through the Poisson branch
 - overdispersed residuals use held-out complete-day moment estimation for NB
 - underdispersed residuals route to Generalized Poisson GP1, not a rejection branch
@@ -202,6 +210,7 @@ report = report_window_variance(
 - `observed_event_rate` must pass `min_event_rate`; `zero_window_proportion` must pass `max_zero_window_proportion`
 - inspect `candidate_audit`, `candidate_pairs`, `model_family`, and `model_result` for every increment
 - `recommended_window` is the native narrowest 1-SE model-valid W; it is not a closeness-to-one Fano ranking
+- `w_selection_method` reports `equidispersion` or `minimum F(H,W)` and is required for selected rolling increments
 - NB increments expose `model_result["markov_order"]`, `model_result["diagnostics"]`, and `variance_report`
 - the variance report distinguishes Poisson sampling, dispersion, GP epistemic variance, systematic trajectory variance, and bootstrap bounds
 - complete-day bootstrap status is `computed`, `computed_downgraded_to_poisson`, `insufficient_day_groups`, or `observation_day_ids_unavailable`
@@ -224,17 +233,19 @@ report = report_window_variance(
 - do not assume the notebook working directory is the repository root; walk upward to `src/count_ts_window_selector`
 - keep `retail_download.ipynb` and `seattle_library_download.ipynb` download/normalization-only
 - keep shared Seattle/Olist analysis in `api_overview.ipynb`: active-window screen, two increments, model-family audit, largest-valid-W illustration, variance report, and daily representation
-- keep London-specific exploratory analysis in `london_fire_brigade_analysis.ipynb` or a clearly labeled manuscript appendix until it is integrated with a shared three-dataset rolling notebook
+- use `notebooks/rolling_evaluation_example.ipynb` for the shared three-dataset rolling example and W-selection audit
+- keep London-specific exploratory analysis in `london_fire_brigade_analysis.ipynb` or a clearly labeled manuscript appendix
 - do not duplicate timestamp parsing, hourly aggregation, GP fitting, or daily-table construction in notebooks when package APIs exist
 - `api_overview.ipynb` intentionally differs from package policy by choosing the largest model-valid W for illustration; label that distinction clearly
 - never treat the previous increment's H, W, Markov order, GP, or dispersion as authority for the next increment
 - use `min_windows=30` as the production default; lower values require an explicit exploratory label
 - keep documentation synchronized with `roll_macro_window`, `fit_window_count_model`, and `report_window_variance`
 - do not describe `selected_window` from full-range diagnostics as the rolling recommendation
-- keep `documentation/count_data_modeling_design.md` as the single authoritative design; do not recreate separate D2, LaTeX, SVG, or PDF design artifacts in `documentation/`
+- treat `documentation/consolidated_doc.md` plus current implementation/tests as the active design authority; do not recreate separate D2 design artifacts
 - when discussing the statistical interpretation, distinguish conditional distribution, serial dependence, functional mean variation, and residual overdispersion
 - do not describe Fano acceptance as proof of homogeneous Poisson behavior, and do not describe NB acceptance as proof of a Gamma-Poisson mechanism
-- GPy supplies Poisson-Laplace count inference; exact NB likelihood inference remains a future extension and the current NB branch is moment-based
+- GPy supplies Poisson-Laplace count inference and conditional-mean quasi-likelihood estimation; exact NB/GP1 likelihood inference remains a future extension
+- coarse `W > Delta` sub-slot weights are pooled from historical `B_{H*,r}` data and evaluated on the base grid; coarse candidates win only when base-grid likelihood improves, not because they smooth peaks
 - daily exports begin at the first full day and end at the last full day in the selected H, with omission metadata retained
 - TSEDA exports remain two-column `window_midpoint,arrival_intensity` files with explicit sampling period and units
 
@@ -250,16 +261,17 @@ The manuscript work is organized as separate Section drafts under `documentation
 
 Current empirical manuscript facts:
 
-- Seattle native rolling examples select $H=14$ days, $W=1$ hour, and Negative Binomial model family in the first two executed increments.
-- Olist native rolling examples select $H=14$ days, $W=1$ hour, and Negative Binomial model family in the first two executed increments.
-- London 2024 H1 native rolling examples select $H=14$ days, $W=1$ hour, and Poisson model family in the first two executed increments.
+- The executed `rolling_evaluation_example.ipynb` verifies two increments for each of Seattle, Olist, and London and asserts non-null H/W plus a valid W selection method.
+- Current Seattle results select $H=30$ days then $H=14$ days, always $W=1$ hour; both use `minimum F(H,W)`.
+- Current Olist results select $H=30$ days and $W=1$ hour in both increments; both use `minimum F(H,W)`.
+- Current London 2024 H1 results select $H=14$ days and $W=1$ hour in both increments; both use `equidispersion`.
 - London is a full-day `[00:00,24:00)` active period in the H1 screen, with 180 complete days and zero outside-event proportion.
 - The largest-valid-$W$ illustration selects $W=10$ hours for Seattle, $W=17$ hours for Olist, and $W=12$ hours for London under $H=30$ days. These are illustrations, not native package recommendations.
 - London Poisson variance uses the four-component model-adjusted decomposition: Poisson sampling plus GP epistemic and trajectory variance components, with zero dispersion excess.
 - A complete empirical Randomized PIT, log-score, energy-score, Diebold-Mariano, and shape-diagnostics run is not yet executed for all three datasets. Manuscript text must label these as future/required validation until results exist.
 - The prequential benchmark plan evaluates $R=30$ consecutive increments with $s_R=1$ day per dataset: 300 hourly observations for Seattle, 510 for Olist, and 720 for London. Consecutive origins overlap, so Energy Score differences use Newey-West HAC variance with the Harvey-Leybourne-Newbold small-sample adjustment. Discrete predictive distributions use GPy Laplace latent-intensity draws followed by Poisson, moment-based NB, or GP1 count sampling according to the active branch.
 
-Keep all manuscript drafts aligned with Section 2's implementation: stratified Fano, additive GPy Poisson-Laplace count GP, moment-based NB fallback, GP1 underdispersion branch, held-out Pearson dispersion, complete-day bootstrap with clamped alpha and Poisson downgrade, four-component variance decomposition, and native 1-SE $W$/$H$ selection. GPy supplies fitted count-scale means and Laplace posterior uncertainty; do not describe the NB branch as exact GPy NB-likelihood inference or a log-plus-one/sklearn Gaussian regression.
+Keep all manuscript drafts aligned with Section 2's implementation: discretization as a count-process variance-bounding choice, stratified Fano with equidispersion-first per-H minimum-F fallback, additive GPy Poisson-Laplace conditional-mean quasi-likelihood GP, moment-based NB fallback, GP1 underdispersion branch, strictly held-out Pearson dispersion and alpha estimation, complete-day bootstrap with clamped alpha and Poisson downgrade, four-component variance decomposition, and native 1-SE $W$/$H$ selection. Coarse W candidates must be disaggregated to and scored on the base grid, so smoothing alone cannot justify their selection. Report mean wall-clock runtime per rolling origin, hardware, and software when publishing computational-tractability evidence for \(n_{H,W}\le720\). GPy supplies fitted count-scale means and Laplace posterior uncertainty; do not describe the NB branch as exact GPy NB-likelihood inference or a log-plus-one/sklearn Gaussian regression.
 
 # Quick validation commands
 ```bash
@@ -284,6 +296,12 @@ cd /home/rajiv/programming/count_ts_window_selector
   notebooks/api_overview.ipynb \
   --output /tmp/api_overview.executed.ipynb \
   --ExecutePreprocessor.timeout=1800
+
+# Executed three-dataset W-screening and rolling-selection evidence.
+./.venv/bin/python -m jupyter nbconvert --to notebook --execute \
+  notebooks/rolling_evaluation_example.ipynb \
+  --output /tmp/rolling_evaluation_example.executed.ipynb \
+  --ExecutePreprocessor.timeout=1800
 ```
 
 A successful package run reports the current pytest pass count, including GP/AR fitting and deterministic Poisson fixtures. Re-run the suite after implementation changes rather than relying on a fixed historical count. Re-estimate empirical selections rather than hard-coding them into tests or API logic. The Seattle/Olist overview and London H1 run are separate evidence sources and must not be mixed as independent replicates.
@@ -291,11 +309,11 @@ A successful package run reports the current pytest pass count, including GP/AR 
 ## Notes for future agents
 This project targets higher-event-rate count data. Sparse or zero-heavy series still belong outside the non-hurdle workflow. The current production defaults are `min_event_rate=5.0`, `max_zero_window_proportion=0.1`, `min_windows=30`, `confidence_level=0.90`, and `roll_step="1 day"`.
 
-The implemented rolling workflow evaluates every `(H, W)` independently, uses slot-stratified Fano and blocked-day validation, fits additive GPy Poisson-Laplace GP/AR candidates, routes residual over/underdispersion through NB/GP1, applies clamped held-out complete-day bootstrap logic, and returns `no_reliable_pair` only after all candidates fail. The native selection policy is 1-SE base-grid LogS, narrowest valid W, then shortest supporting H.
+The implemented rolling workflow evaluates every `(H, W)` independently, uses slot-stratified Fano to retain all equidispersed widths per H or one minimum-F fallback, fits only retained additive GPy Poisson-Laplace GP/AR candidates, routes residual over/underdispersion through NB/GP1, applies clamped held-out complete-day bootstrap logic, and returns `no_reliable_pair` only after all candidates fail. The native selection policy is 1-SE base-grid LogS across retained model-valid pairs, narrowest valid W, then shortest supporting H. Every recommended increment reports `w_selection_method` as `equidispersion` or `minimum F(H,W)`.
 
 Current status boundaries:
-- implemented: active-window screen, slot-stratified Fano, same-day boundary-masked AR features, Markov-order search, additive GPy 1.13.1 Poisson-Laplace fitting, moment-based NB fallback, Generalized Poisson GP1 routing, held-out complete-day bootstrap with alpha clamping and Poisson downgrade, four-component variance reports, and 1-SE LogS pair selection
+- implemented: active-window screen, slot-stratified Fano, per-H equidispersion-first/minimum-F fallback, W-selection provenance, same-day boundary-masked AR features, Markov-order search, additive GPy 1.13.1 Poisson-Laplace fitting, moment-based NB fallback, Generalized Poisson GP1 routing, held-out complete-day bootstrap with alpha clamping and Poisson downgrade, four-component variance reports, and 1-SE LogS pair selection
 - manuscript Section 5: practitioner guidance for active-window $A$, candidate-horizon $H$, and statistically constrained micro-window $W$, limitations, conclusion, and software availability
 - planned: exact count-likelihood GP, separately selectable quasi-Poisson family, mutual-information-based nonlinear order selection, automatic population-tail moment estimation, and complete row-level residual/profile export for independent client tooling
 
-Do not claim a planned extension is implemented. Keep [documentation/count_data_modeling_design.md](documentation/count_data_modeling_design.md) as the sole design authority and preserve package/client separation for post-GP residual profiling. Because `documentation/` is ignored by Git, do not silently change tracking or rewrite history for manuscript drafts without an explicit repository-policy decision.
+Do not claim a planned extension is implemented. Use [documentation/consolidated_doc.md](documentation/consolidated_doc.md) together with the current implementation and tests as the active design authority, and preserve package/client separation for post-GP residual profiling. Because `documentation/` is ignored by Git, do not silently change tracking or rewrite history for manuscript drafts without an explicit repository-policy decision.
