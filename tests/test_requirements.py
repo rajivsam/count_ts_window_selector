@@ -24,6 +24,14 @@ from count_ts_window_selector import (
     extract_horizon,
     filter_candidate_windows,
     fit_window_count_model,
+    compute_cumulative_diagnostics,
+    compute_energy_score,
+    compute_randomized_pit,
+    evaluate_prequential_forecasts,
+    export_fit_artifacts,
+    plot_scale_dispersion,
+    report_bias_variance_ledger,
+    sample_predictive_trajectories,
     recommend_optimal_horizon,
     recommend_optimal_micro_window,
     rank_accepted_windows,
@@ -1155,6 +1163,93 @@ def test_active_window_screening_detects_london_operating_block() -> None:
     assert result["inside_event_count"] == 6038
     assert result["outside_event_count"] == 0
     assert len(result["slot_audit"]) == 24
+
+
+def test_predictive_evaluation_and_ledger_api() -> None:
+    import numpy as np
+
+    trajectories = sample_predictive_trajectories(
+        [9.0, 10.0, 11.0],
+        model_family="poisson",
+        n_trajectories=20,
+        seed=7,
+    )
+    assert trajectories.shape == (20, 3)
+    assert np.all(trajectories >= 0)
+
+    energy = compute_energy_score(trajectories, [10.0, 10.0, 10.0])
+    assert energy["energy_score"] >= 0.0
+
+    from scipy import stats
+
+    cdf = np.asarray([
+        [stats.poisson.cdf(observation, mean) for observation in range(40)]
+        for mean in [9.0, 10.0, 11.0]
+    ], dtype=float)
+    pit = compute_randomized_pit([9.0, 10.0, 11.0], cdf, seed=3)
+    assert len(pit["pit_values"]) == 3
+
+    cumulative = compute_cumulative_diagnostics(trajectories, [9.0, 10.0, 11.0])
+    assert len(cumulative["checkpoints"]) == 3
+
+    ledger = report_bias_variance_ledger(
+        np.asarray([[9.0, 10.0], [10.0, 12.0]]),
+        np.asarray([[9.5, 10.0], [9.5, 11.0]]),
+        np.asarray([[0.1, 0.2], [0.1, 0.2]]),
+        np.asarray([[9.5, 10.0], [9.5, 11.0]]),
+    )
+    assert len(ledger["bucket_mse"]) == 2
+
+
+def test_prequential_forecast_evaluation() -> None:
+    import numpy as np
+
+    observations = np.asarray([[9.0, 10.0], [10.0, 11.0]])
+    trajectories = np.asarray([
+        [[9.0, 10.0], [10.0, 11.0]],
+        [[10.0, 11.0], [9.0, 12.0]],
+    ])
+    report = evaluate_prequential_forecasts(observations, trajectories)
+
+    assert report["number_of_forecast_days"] == 2
+    assert len(report["daily_energy_scores"]) == 2
+    assert len(report["cumulative_mse"]) == 2
+
+
+def test_export_fit_artifacts_writes_row_level_csv(tmp_path: Path) -> None:
+    output_path = tmp_path / "fit_artifacts.csv"
+    report = export_fit_artifacts(
+        {
+            "counts": [9.0, 11.0],
+            "fitted_means": [10.0, 10.0],
+            "fitted_log_standard_deviation": [0.1, 0.2],
+            "markov_order": 1,
+            "model_family": "poisson",
+        },
+        output_path=output_path,
+    )
+    assert report["number_of_rows"] == 2
+    assert output_path.exists()
+
+
+def test_plot_scale_dispersion_accepts_daily_counts(tmp_path: Path) -> None:
+    daily_counts = [
+        [1, 2, 3, 4, 5, 6, 7, 8],
+        [2, 2, 4, 4, 6, 6, 8, 8],
+        [1, 3, 2, 5, 4, 7, 6, 9],
+    ]
+    output_path = tmp_path / "scale_dispersion.png"
+
+    figure = plot_scale_dispersion(
+        daily_counts=daily_counts,
+        candidate_windows=[1, 2, 4],
+        output_path=output_path,
+    )
+
+    assert output_path.exists()
+    assert figure.axes[0].get_xlabel() == "Between-slot mean count"
+    assert figure.axes[0].get_ylabel() == "Between-day slot variance"
+    assert len(figure.axes[0].collections) >= 3
 
 
 def test_active_window_rejection_recommends_hurdle_model_with_audit() -> None:

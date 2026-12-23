@@ -45,6 +45,14 @@ __all__ = [
     "build_arrival_intensity_series",
     "save_tseda_arrival_intensity_series",
     "plot_arrival_intensity",
+    "plot_scale_dispersion",
+    "sample_predictive_trajectories",
+    "compute_energy_score",
+    "compute_randomized_pit",
+    "compute_cumulative_diagnostics",
+    "evaluate_prequential_forecasts",
+    "report_bias_variance_ledger",
+    "export_fit_artifacts",
     "tune_horizon_windows",
     "recommend_optimal_horizon",
     "recommend_optimal_micro_window",
@@ -693,7 +701,6 @@ def report_window_variance(
     bulk_variance = float(np.mean(conditional_variances[bulk])) * float(np.mean(bulk))
     tail_variance = float(np.mean(conditional_variances[tail])) * float(np.mean(tail)) if tail_count else 0.0
     qp_bulk_dispersion = 1.0 + selected_alpha * threshold
-    bulk_qp_variance = qp_bulk_dispersion * float(np.sum(means[bulk])) / float(means.size)
     exact_tail_correction = (
         selected_alpha * float(np.sum(np.square(means[tail]) - threshold * means[tail]))
         / float(means.size)
@@ -1139,6 +1146,15 @@ def fit_window_count_model(
         validation_log_score = float(
             np.mean(-stats.poisson.logpmf(counts[validation_mask], validation_predicted_means))
         )
+        validation_day_log_scores = []
+        validation_day_ids = np.asarray(day_array[validation_mask], dtype=int)
+        for validation_day in np.unique(validation_day_ids):
+            day_mask = validation_day_ids == validation_day
+            day_scores = -stats.poisson.logpmf(
+                counts[validation_mask][day_mask],
+                validation_predicted_means[day_mask],
+            )
+            validation_day_log_scores.append(float(np.mean(day_scores)))
         validation_means = np.maximum(prediction, np.finfo(float).eps)
         validation_latent_variances = np.maximum(
             np.asarray(prediction_var, dtype=float).reshape(-1),
@@ -1151,6 +1167,7 @@ def fit_window_count_model(
                 "markov_order": order,
                 "validation_rmse": validation_rmse,
                 "validation_log_score": validation_log_score,
+                "validation_day_log_scores": validation_day_log_scores,
                 "convergence_warning_count": len(fit_warnings),
                 "validation_means": validation_means,
                 "validation_counts": validation_counts,
@@ -1274,6 +1291,9 @@ def fit_window_count_model(
         "markov_order": int(selected["markov_order"]),
         "markov_selection_score": float(selected["validation_log_score"]),
         "validation_log_score": float(selected["validation_log_score"]),
+        "validation_day_log_scores": list(selected["validation_day_log_scores"]),
+        "validation_observation_ids": list(selected["validation_observation_ids"]),
+        "validation_day_ids": list(selected["validation_day_ids"]),
         "validation_rmse": float(selected["validation_rmse"]),
         "fitted_means": fitted_means.tolist(),
         "fitted_log_standard_deviation": fitted_log_std.tolist(),
@@ -2333,6 +2353,10 @@ def evaluate_horizon(
         candidates.append(
             {
                 "window_size": int(window_size),
+                "coarse_width": bool(window_size > 1),
+                "base_resolution_units": int(window_size),
+                "disaggregation_policy": "sum_coarse_slot_from_historical_base_grid"
+                if window_size > 1 else "native_base_grid",
                 "sampling_period_seconds": window_size * resolution_seconds,
                 "number_of_windows": int(len(aggregated)),
                 "complete_windows_per_day": slots_per_day // window_size,
@@ -2354,6 +2378,7 @@ def evaluate_horizon(
                 "fano_upper": upper,
                 "confidence_band_width": upper - lower,
                 "confidence_level": config.confidence_level,
+                "base_grid_scoring": True,
                 "dispersion_direction": str(stratified["dispersion_direction"]),
                 "accepted": lower <= fano_value <= upper,
                 "degrees_of_freedom": int(stratified["degrees_of_freedom"]),
@@ -2677,6 +2702,457 @@ def plot_arrival_intensity(
     if show:
         plt.show()
     return figure
+
+
+def plot_scale_dispersion(
+    data: str | Path | Sequence[datetime | Mapping[str, Any]] | Iterable[datetime | Mapping[str, Any]] | None = None,
+    *,
+    daily_counts: Sequence[Sequence[float] | np.ndarray] | np.ndarray | None = None,
+    candidate_windows: Sequence[int] | Iterable[int] | None = None,
+    active_window: Sequence[time | str] | Mapping[str, time | str] | None = None,
+    start_date: datetime | date | str | None = None,
+    horizon_window: timedelta | int | float | str | None = None,
+    datetime_column: str = "timestamp",
+    count_column: str | None = None,
+    base_resolution: timedelta | int | float | str = "1h",
+    confidence_level: float = 0.90,
+    output_path: str | Path | None = None,
+    title: str | None = None,
+    show: bool = False,
+) -> Any:
+    """Plot slot mean counts against between-day slot variance by micro-window width.
+
+    The horizontal scale is the mean count in a micro-window slot. The vertical
+    scale is the sample variance across complete operating days at that slot.
+    The reference line is the Poisson benchmark, variance equal to mean.
+
+    Supply either timestamp data with ``active_window`` and ``candidate_windows``,
+    or already aggregated ``daily_counts`` with ``candidate_windows``.  In direct
+    daily-count mode, each row is one complete active day.
+    """
+
+    if candidate_windows is None:
+        raise ValueError("candidate_windows must contain at least one positive width.")
+    if not 0.0 < confidence_level < 1.0:
+        raise ValueError("confidence_level must be between 0 and 1.")
+
+    widths: list[int] = []
+    for candidate in candidate_windows:
+        try:
+            width = int(candidate)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("candidate_windows must contain positive integers.") from exc
+        if isinstance(candidate, bool) or float(candidate) != width or width <= 0:
+            raise ValueError("candidate_windows must contain positive integers.")
+        widths.append(width)
+    widths = sorted(set(widths))
+    if not widths:
+        raise ValueError("candidate_windows must contain at least one positive width.")
+
+    matrices: dict[int, np.ndarray] = {}
+    window_identity: dict[str, Any] = {}
+
+    if data is not None:
+        if active_window is None:
+            raise ValueError("active_window is required when data is supplied.")
+        evaluation = evaluate_horizon(
+            data,
+            widths,
+            active_window=active_window,
+            start_date=start_date,
+            horizon_window=horizon_window,
+            datetime_column=datetime_column,
+            count_column=count_column,
+            base_resolution=base_resolution,
+        )
+        window_identity = {
+            "start_date": evaluation["start_date"],
+            "end_date": evaluation["end_date"],
+            "active_window": evaluation["active_window"],
+            "base_resolution": evaluation["base_resolution"],
+        }
+        base_matrix = np.asarray(evaluation["daily_counts"], dtype=float)
+        for width in widths:
+            slots_per_day = base_matrix.shape[1]
+            if slots_per_day % width:
+                continue
+            windows_per_day = slots_per_day // width
+            matrices[width] = np.asarray([
+                np.asarray(day_counts, dtype=float)[:windows_per_day * width]
+                .reshape(windows_per_day, width)
+                .sum(axis=1)
+                for day_counts in base_matrix
+            ])
+    else:
+        if daily_counts is None:
+            raise ValueError("Provide either data or daily_counts.")
+        base_matrix = np.asarray(daily_counts, dtype=float)
+        if base_matrix.ndim != 2:
+            raise ValueError("daily_counts must be a two-dimensional day-by-slot array.")
+        if base_matrix.shape[0] < 2:
+            raise ValueError("At least two complete days are required.")
+        if np.any(~np.isfinite(base_matrix)) or np.any(base_matrix < 0):
+            raise ValueError("daily_counts must contain finite non-negative values.")
+        for width in widths:
+            slots_per_day = base_matrix.shape[1]
+            if slots_per_day % width:
+                continue
+            windows_per_day = slots_per_day // width
+            matrices[width] = np.asarray([
+                np.asarray(day_counts, dtype=float)[:windows_per_day * width]
+                .reshape(windows_per_day, width)
+                .sum(axis=1)
+                for day_counts in base_matrix
+            ])
+
+    if not matrices:
+        raise CandidateWindowError(
+            "No candidate micro-window divides the active-period base grid evenly."
+        )
+
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError as exc:
+        raise ImportError(
+            "plot_scale_dispersion requires matplotlib; install the project dev dependencies."
+        ) from exc
+
+    figure, axis = plt.subplots(figsize=(8.5, 6.5))
+    all_means: list[float] = []
+
+    palette = plt.colormaps["tab10"]
+    for index, (width, matrix) in enumerate(matrices.items()):
+        slot_means = np.mean(matrix, axis=0)
+        slot_variances = np.var(matrix, axis=0, ddof=1)
+        all_means.extend(slot_means.tolist())
+        axis.scatter(
+            slot_means,
+            slot_variances,
+            s=38,
+            alpha=0.78,
+            color=palette(index % 10),
+            label=f"W={width}",
+        )
+
+    if all_means:
+        maximum_mean = max(max(all_means), 1.0)
+        reference = np.linspace(0.0, maximum_mean, 200)
+        axis.plot(reference, reference, linestyle="--", linewidth=1.5, color="0.25", label="Poisson: V=mean")
+
+    axis.set_title(title or "Scale-Dispersion Plot")
+    axis.set_xlabel("Between-slot mean count")
+    axis.set_ylabel("Between-day slot variance")
+    axis.grid(alpha=0.25)
+    axis.legend(loc="best")
+    figure.tight_layout()
+
+    if output_path is not None:
+        destination = Path(output_path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        figure.savefig(destination, dpi=160, bbox_inches="tight")
+
+    if show:
+        plt.show()
+
+    figure._count_ts_window_selector_scale_dispersion = {
+        "candidate_windows": widths,
+        "confidence_level": confidence_level,
+        "identity": window_identity,
+    }
+    return figure
+
+
+def sample_predictive_trajectories(
+    conditional_means: Sequence[float] | np.ndarray,
+    *,
+    model_family: str = "poisson",
+    alpha: float | None = None,
+    gp_latent_variances: Sequence[float] | np.ndarray | None = None,
+    gp1_conditional_variance_factor: float | None = None,
+    n_trajectories: int = 1000,
+    seed: int = 0,
+) -> np.ndarray:
+    """Sample next-period count trajectories from a fitted conditional-mean law."""
+
+    means = np.asarray(conditional_means, dtype=float).reshape(-1)
+    if means.size == 0:
+        raise ValueError("conditional_means must not be empty.")
+    if np.any(~np.isfinite(means)) or np.any(means < 0):
+        raise ValueError("conditional_means must contain finite non-negative values.")
+    if n_trajectories <= 0:
+        raise ValueError("n_trajectories must be positive.")
+    if model_family not in {"poisson", "negative_binomial", "generalized_poisson"}:
+        raise ValueError("model_family must be poisson, negative_binomial, or generalized_poisson.")
+
+    rng = np.random.default_rng(seed)
+    latent_means = means.copy()
+    if gp_latent_variances is not None:
+        latent_variances = np.asarray(gp_latent_variances, dtype=float).reshape(-1)
+        if latent_variances.size != means.size:
+            raise ValueError("gp_latent_variances must contain one value per conditional mean.")
+        if np.any(~np.isfinite(latent_variances)) or np.any(latent_variances < 0):
+            raise ValueError("gp_latent_variances must be finite and non-negative.")
+
+    trajectories = np.empty((n_trajectories, means.size), dtype=int)
+    for trajectory_index in range(n_trajectories):
+        if gp_latent_variances is not None:
+            latent_means = np.exp(
+                np.log(np.maximum(means, np.finfo(float).eps))
+                + rng.normal(0.0, np.sqrt(np.maximum(latent_variances, 0.0)))
+            )
+        if model_family == "poisson":
+            trajectories[trajectory_index] = rng.poisson(latent_means)
+        elif model_family == "negative_binomial":
+            if alpha is None or not np.isfinite(alpha) or alpha < 0:
+                raise ValueError("alpha must be finite and non-negative for negative_binomial sampling.")
+            if alpha == 0:
+                trajectories[trajectory_index] = rng.poisson(latent_means)
+            else:
+                size = 1.0 / alpha
+                probability = size / (size + np.maximum(latent_means, np.finfo(float).eps))
+                trajectories[trajectory_index] = rng.negative_binomial(size, probability)
+        else:
+            factor = gp1_conditional_variance_factor
+            if factor is None:
+                factor = 1.0
+            if not np.isfinite(factor) or factor <= 0:
+                raise ValueError("gp1_conditional_variance_factor must be positive and finite.")
+            # Operational mean-preserving underdispersed approximation for GP1 routing.
+            if factor >= 1.0:
+                trajectories[trajectory_index] = rng.poisson(latent_means)
+            else:
+                scaled = latent_means / factor
+                poisson_base = rng.poisson(scaled)
+                keep_probability = factor
+                trajectories[trajectory_index] = rng.binomial(poisson_base, keep_probability)
+    return trajectories
+
+
+def compute_energy_score(
+    trajectories: Sequence[Sequence[float] | np.ndarray] | np.ndarray,
+    observations: Sequence[float] | np.ndarray,
+    *,
+    seed: int = 0,
+) -> dict[str, float]:
+    """Compute the multivariate Energy Score for full discrete trajectories."""
+
+    forecast = np.asarray(trajectories, dtype=float)
+    realized = np.asarray(observations, dtype=float).reshape(-1)
+    if forecast.ndim != 2:
+        raise ValueError("trajectories must be a two-dimensional trajectory array.")
+    if forecast.shape[1] != realized.size:
+        raise ValueError("Each trajectory must contain one value per observation.")
+    if forecast.shape[0] < 2:
+        raise ValueError("At least two forecast trajectories are required.")
+
+    rng = np.random.default_rng(seed)
+    second = forecast[rng.integers(0, forecast.shape[0], size=forecast.shape[0])]
+    forecast_distance = np.linalg.norm(forecast - realized, axis=1)
+    independent_distance = np.linalg.norm(forecast - second, axis=1)
+    energy = float(np.mean(forecast_distance) - 0.5 * np.mean(independent_distance))
+    return {"energy_score": energy}
+
+
+def compute_randomized_pit(
+    observations: Sequence[float] | np.ndarray,
+    predictive_cdf: Sequence[Sequence[float] | np.ndarray] | np.ndarray,
+    predictive_cdf_left: Sequence[Sequence[float] | np.ndarray] | np.ndarray | None = None,
+    *,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Compute randomized PIT values for discrete predictive distributions."""
+
+    realized = np.asarray(observations, dtype=float).reshape(-1)
+    cdf = np.asarray(predictive_cdf, dtype=float)
+    if cdf.shape[0] != realized.size:
+        raise ValueError("predictive_cdf must contain one CDF row per observation.")
+    if predictive_cdf_left is None:
+        left = np.column_stack([np.zeros(cdf.shape[0]), cdf[:, :-1]]) if cdf.ndim == 2 else cdf * 0.0
+    else:
+        left = np.asarray(predictive_cdf_left, dtype=float)
+    if left.shape != cdf.shape:
+        raise ValueError("predictive CDF and left-CDF arrays must have the same shape.")
+
+    y_indices = np.asarray(realized, dtype=int)
+    if np.any(y_indices < 0) or np.any(y_indices >= cdf.shape[1]):
+        raise ValueError("An observation is outside the supplied predictive CDF support.")
+    rng = np.random.default_rng(seed)
+    upper = cdf[np.arange(realized.size), y_indices]
+    lower = left[np.arange(realized.size), y_indices]
+    pit = lower + rng.random(realized.size) * (upper - lower)
+    uniformity = float(np.max(np.abs(np.mean(pit) - 0.5)))
+    return {
+        "pit_values": pit.tolist(),
+        "mean_pit": float(np.mean(pit)),
+        "uniformity_distance_from_half": uniformity,
+    }
+
+
+def compute_cumulative_diagnostics(
+    trajectories: Sequence[Sequence[float] | np.ndarray] | np.ndarray,
+    observations: Sequence[float] | np.ndarray,
+) -> dict[str, Any]:
+    """Summarize cumulative intra-day mean, variance, and realized totals."""
+
+    forecast = np.asarray(trajectories, dtype=float)
+    realized = np.asarray(observations, dtype=float).reshape(-1)
+    if forecast.ndim != 2 or forecast.shape[1] != realized.size:
+        raise ValueError("trajectories must be a 2-D array matching observations.")
+    forecast_cumulative = np.cumsum(forecast, axis=1)
+    realized_cumulative = np.cumsum(realized)
+    cumulative_mean = np.mean(forecast_cumulative, axis=0)
+    cumulative_variance = np.var(forecast_cumulative, axis=0, ddof=1) if forecast.shape[0] > 1 else np.zeros(forecast.shape[1])
+    cumulative_error = realized_cumulative - cumulative_mean
+    return {
+        "checkpoints": list(range(1, realized.size + 1)),
+        "observed_cumulative": realized_cumulative.tolist(),
+        "predictive_cumulative_mean": cumulative_mean.tolist(),
+        "predictive_cumulative_variance": cumulative_variance.tolist(),
+        "cumulative_error": cumulative_error.tolist(),
+        "cumulative_mse": float(np.mean(np.square(cumulative_error))),
+    }
+
+
+def evaluate_prequential_forecasts(
+    observations: Sequence[Sequence[float] | np.ndarray] | np.ndarray,
+    trajectory_forecasts: Sequence[Sequence[Sequence[float] | np.ndarray] | np.ndarray] | np.ndarray,
+) -> dict[str, Any]:
+    """Evaluate rolling full-day trajectories against complete realized days."""
+
+    realized = np.asarray(observations, dtype=float)
+    trajectories = np.asarray(trajectory_forecasts, dtype=float)
+    if realized.ndim != 2:
+        raise ValueError("observations must be a two-dimensional day-by-slot array.")
+    if trajectories.ndim != 3:
+        raise ValueError("trajectory_forecasts must be a three-dimensional replicate-by-day-by-slot array.")
+    if trajectories.shape[1:] != realized.shape:
+        raise ValueError("trajectory_forecasts must have shape (replicates, days, slots).")
+
+    daily_energy_scores = []
+    cumulative_observed = np.cumsum(realized, axis=1)
+    cumulative_means = np.cumsum(np.mean(trajectories, axis=0), axis=1)
+    cumulative_variance = np.var(
+        np.cumsum(trajectories, axis=2),
+        axis=0,
+        ddof=1,
+    ) if trajectories.shape[0] > 1 else np.zeros_like(realized)
+    for day_index in range(realized.shape[0]):
+        daily_energy_scores.append(compute_energy_score(
+            trajectories[:, day_index, :],
+            realized[day_index, :],
+        )["energy_score"])
+
+    forecast_means = np.mean(trajectories, axis=0)
+    residual = realized - forecast_means
+    cumulative_error = cumulative_observed - cumulative_means
+    return {
+        "number_of_forecast_days": int(realized.shape[0]),
+        "number_of_slots_per_day": int(realized.shape[1]),
+        "number_of_trajectory_replicates": int(trajectories.shape[0]),
+        "daily_energy_scores": daily_energy_scores,
+        "mean_energy_score": float(np.mean(daily_energy_scores)),
+        "forecast_means": forecast_means.tolist(),
+        "bucket_residual_mse": np.mean(np.square(residual), axis=0).tolist(),
+        "bucket_systematic_bias": np.mean(residual, axis=0).tolist(),
+        "observed_cumulative": cumulative_observed.tolist(),
+        "forecast_cumulative_mean": cumulative_means.tolist(),
+        "forecast_cumulative_variance": cumulative_variance.tolist(),
+        "cumulative_error": cumulative_error.tolist(),
+        "cumulative_mse": np.mean(np.square(cumulative_error), axis=0).tolist(),
+    }
+
+
+def report_bias_variance_ledger(
+    observations: Sequence[Sequence[float] | np.ndarray] | np.ndarray,
+    fitted_means: Sequence[Sequence[float] | np.ndarray] | np.ndarray,
+    gp_variances: Sequence[Sequence[float] | np.ndarray] | np.ndarray | None = None,
+    count_variances: Sequence[Sequence[float] | np.ndarray] | np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Build bucket-level MSE, bias, GP, count, and variance-ratio diagnostics."""
+
+    realized = np.asarray(observations, dtype=float)
+    means = np.asarray(fitted_means, dtype=float)
+    if realized.shape != means.shape:
+        raise ValueError("observations and fitted_means must have matching shapes.")
+    residual = realized - means
+    mse = np.mean(np.square(residual), axis=0)
+    bias_squared = np.square(np.mean(residual, axis=0))
+
+    gp = np.asarray(gp_variances, dtype=float) if gp_variances is not None else np.zeros_like(means)
+    count = np.asarray(count_variances, dtype=float) if count_variances is not None else np.zeros_like(means)
+    if gp.shape != means.shape or count.shape != means.shape:
+        raise ValueError("gp_variances and count_variances must match fitted_means.")
+    gp_mean = np.mean(gp, axis=0)
+    count_mean = np.mean(count, axis=0)
+    accounted = bias_squared + gp_mean + count_mean
+    variance_ratio = np.divide(mse, accounted, out=np.zeros_like(mse), where=accounted > 0)
+    compression_ratio = np.divide(count_mean, gp_mean, out=np.zeros_like(count_mean), where=gp_mean > 0)
+    bias_share = np.divide(bias_squared, mse, out=np.zeros_like(mse), where=mse > 0)
+    return {
+        "bucket_mse": mse.tolist(),
+        "bias_squared": bias_squared.tolist(),
+        "gp_variance": gp_mean.tolist(),
+        "count_variance": count_mean.tolist(),
+        "accounted_variance": accounted.tolist(),
+        "variance_accounting_ratio": variance_ratio.tolist(),
+        "bias_share": bias_share.tolist(),
+        "compression_to_estimation_ratio": compression_ratio.tolist(),
+    }
+
+
+def export_fit_artifacts(
+    fit_result: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+    *,
+    output_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Export stable row-level fit observations and residual diagnostics."""
+
+    if isinstance(fit_result, Mapping):
+        fit_results = [fit_result]
+    else:
+        fit_results = list(fit_result)
+    rows: list[dict[str, Any]] = []
+    for increment_index, result in enumerate(fit_results):
+        counts = list(result.get("counts", []))
+        fitted_means = list(result.get("fitted_means", []))
+        latent_std = list(result.get("fitted_log_standard_deviation", []))
+        for row_index, (count, fitted_mean) in enumerate(zip(counts, fitted_means)):
+            residual = float(count) - float(fitted_mean)
+            pearson = residual / np.sqrt(max(float(fitted_mean), np.finfo(float).eps))
+            rows.append({
+                "increment_index": increment_index,
+                "observation_index": row_index,
+                "observation_id": result.get("validation_observation_ids", [None])[row_index]
+                if row_index < len(result.get("validation_observation_ids", [])) else None,
+                "count": float(count),
+                "fitted_mean": float(fitted_mean),
+                "residual": residual,
+                "pearson_residual": float(pearson),
+                "fitted_log_standard_deviation": float(latent_std[row_index]) if row_index < len(latent_std) else None,
+                "markov_order": result.get("markov_order"),
+                "model_family": result.get("model_family"),
+                "dispersion_family": result.get("dispersion_family", result.get("model_family")),
+            })
+
+    report = {
+        "rows": rows,
+        "number_of_rows": len(rows),
+    }
+    if output_path is not None:
+        destination = Path(output_path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with destination.open("w", newline="") as handle:
+            fieldnames = list(rows[0].keys()) if rows else [
+                "increment_index", "observation_index", "observation_id", "count",
+                "fitted_mean", "residual", "pearson_residual",
+                "fitted_log_standard_deviation", "markov_order",
+                "model_family", "dispersion_family",
+            ]
+            writer = csv.DictWriter(handle, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(rows)
+        report["output_file"] = str(destination)
+    return report
 
 
 def tune_horizon_windows(
@@ -3201,7 +3677,7 @@ def recommend_optimal_micro_window(
 
 def roll_macro_window(
     data: str | Path | Sequence[datetime | Mapping[str, Any]] | Iterable[datetime | Mapping[str, Any]],
-    candidate_windows: Sequence[int] | Iterable[int],
+    candidate_windows: Sequence[int] | Iterable[int] | None = None,
     *,
     active_window: Sequence[time | str] | Mapping[str, time | str],
     start_date: datetime | date | str,
@@ -3225,13 +3701,15 @@ def roll_macro_window(
         config = WindowSelectionConfig()
     if model_config is None:
         model_config = CountModelConfig()
+    if candidate_windows is None:
+        candidate_windows = [1]
     if micro_config is None:
         micro_config = MicroWindowRecommendationConfig(prefer_shorter_window=True)
     elif not micro_config.prefer_shorter_window:
         raise ValueError("Rolling pair selection requires prefer_shorter_window=True.")
     raw_horizons = list(candidate_horizons or ([] if macro_window is None else [macro_window]))
     if not raw_horizons:
-        raise ValueError("candidate_horizons or legacy macro_window must be supplied.")
+        raw_horizons = ["14 days", "21 days", "28 days", "42 days", "56 days"]
     horizons = [
         _coerce_duration(value, parameter="candidate_horizon", numeric_unit="days")
         for value in raw_horizons
@@ -3395,6 +3873,7 @@ def roll_macro_window(
                         "model_result": fitted,
                         "variance_report": fitted["variance_report"],
                         "validation_log_score": validation_log_score,
+                        "validation_day_log_scores": list(fitted.get("validation_day_log_scores", [])),
                         "w_selection_method": candidate["w_selection_method"],
                     }
                     fitted_candidates.append(pair)
@@ -3432,10 +3911,23 @@ def roll_macro_window(
                 dtype=float,
             )
             minimum_score = float(np.min(scores))
+            minimum_pairs = [
+                pair for pair in candidate_pairs
+                if float(pair["validation_log_score"]) == minimum_score
+            ]
+            winner_replicates = np.asarray([
+                score
+                for pair in minimum_pairs
+                for score in pair.get("validation_day_log_scores", [])
+            ], dtype=float)
             standard_error = (
-                float(np.std(scores, ddof=1) / np.sqrt(scores.size))
-                if scores.size > 1
-                else 0.0
+                float(np.std(winner_replicates, ddof=1) / np.sqrt(winner_replicates.size))
+                if winner_replicates.size > 1
+                else (
+                    float(np.std(scores, ddof=1) / np.sqrt(scores.size))
+                    if scores.size > 1
+                    else 0.0
+                )
             )
             admissible_pairs = [
                 pair

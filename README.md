@@ -216,6 +216,7 @@ recommendation for the rolling `(H, W)` workflow:
 from count_ts_window_selector import (
     build_arrival_intensity_series,
     plot_arrival_intensity,
+    plot_scale_dispersion,
     save_tseda_arrival_intensity_series,
 )
 
@@ -252,6 +253,68 @@ if selected is not None:
 The selected-window TSEDA CSV is saved with `window_midpoint` and
 `arrival_intensity` columns. The midpoint represents the temporal center of
 each complete, non-overlapping selected window.
+
+Plot slot-level scale dispersion from an approved timestamp dataset or from
+already aggregated complete-day counts:
+
+```python
+from count_ts_window_selector import plot_scale_dispersion
+
+plot_scale_dispersion(
+    "data/london-fire-brigade_timestamp_events.csv",
+    candidate_windows=[1, 2, 3, 4, 6],
+    active_window=("08:00", "20:00"),
+    start_date="2024-01-02",
+    horizon_window="7 days",
+    base_resolution="1h",
+    output_path="data/london_scale_dispersion.png",
+)
+
+# Direct mode: rows are complete operating days and columns are base-resolution slots.
+plot_scale_dispersion(
+    daily_counts=daily_counts,
+    candidate_windows=[1, 2, 4],
+)
+```
+
+The plot compares each slot's between-day mean count with its between-day
+variance and adds the Poisson reference `variance = mean`. Points above the
+line indicate overdispersion at that scale; points below indicate
+underdispersion.
+
+For prospective full-day forecasts, the package exposes trajectory sampling and
+post-fit evaluation APIs:
+
+```python
+from count_ts_window_selector import (
+    sample_predictive_trajectories,
+    compute_energy_score,
+    compute_cumulative_diagnostics,
+    report_bias_variance_ledger,
+    evaluate_prequential_forecasts,
+    export_fit_artifacts,
+)
+
+trajectories = sample_predictive_trajectories(
+    conditional_means=[12.0, 18.0, 15.0],
+    model_family="poisson",
+    n_trajectories=1000,
+    seed=7,
+)
+energy = compute_energy_score(trajectories, [13.0, 17.0, 16.0])
+cumulative = compute_cumulative_diagnostics(trajectories, [13.0, 17.0, 16.0])
+ledger = report_bias_variance_ledger(
+    observations,
+    fitted_means,
+    gp_variances,
+    count_variances,
+)
+prequential = evaluate_prequential_forecasts(observations, trajectory_forecasts)
+fit_rows = export_fit_artifacts(fit_result, output_path="fit_artifacts.csv")
+```
+
+These APIs evaluate and export forecasts without changing the package-selected
+`H`, `W`, Markov order, model family, or variance report.
 
 The same export supports two-stage output: supply the selected macro-horizon's
 `start_date` and `horizon_window` along with its selected micro-window. Omit
