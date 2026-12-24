@@ -254,33 +254,32 @@ The selected-window TSEDA CSV is saved with `window_midpoint` and
 `arrival_intensity` columns. The midpoint represents the temporal center of
 each complete, non-overlapping selected window.
 
-Plot slot-level scale dispersion from an approved timestamp dataset or from
-already aggregated complete-day counts:
+Plot fitted model scale against held-out Pearson dispersion from a fit result,
+or fit candidate widths from complete-day counts:
 
 ```python
 from count_ts_window_selector import plot_scale_dispersion
 
+# One fitted H/W candidate.
 plot_scale_dispersion(
-    "data/london-fire-brigade_timestamp_events.csv",
-    candidate_windows=[1, 2, 3, 4, 6],
-    active_window=("08:00", "20:00"),
-    start_date="2024-01-02",
-    horizon_window="7 days",
-    base_resolution="1h",
+    model_result=fit_result,
     output_path="data/london_scale_dispersion.png",
 )
 
-# Direct mode: rows are complete operating days and columns are base-resolution slots.
+# Compare several fitted H/W candidates or rolling increments.
+plot_scale_dispersion(model_results=rolling_increments)
+
+# Convenience mode: rows are complete operating days and columns are base-resolution slots.
 plot_scale_dispersion(
     daily_counts=daily_counts,
     candidate_windows=[1, 2, 4],
 )
 ```
 
-The plot compares each slot's between-day mean count with its between-day
-variance and adds the Poisson reference `variance = mean`. Points above the
-line indicate overdispersion at that scale; points below indicate
-underdispersion.
+The horizontal axis is the fitted conditional mean count (model scale). The
+vertical axis is held-out Pearson dispersion, `phi_P`. `phi_P = 1` is the
+Poisson equidispersion reference. Points above the line indicate model-scale
+overdispersion; points below indicate underdispersion.
 
 For prospective full-day forecasts, the package exposes trajectory sampling and
 post-fit evaluation APIs:

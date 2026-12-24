@@ -1232,24 +1232,29 @@ def test_export_fit_artifacts_writes_row_level_csv(tmp_path: Path) -> None:
     assert output_path.exists()
 
 
-def test_plot_scale_dispersion_accepts_daily_counts(tmp_path: Path) -> None:
-    daily_counts = [
-        [1, 2, 3, 4, 5, 6, 7, 8],
-        [2, 2, 4, 4, 6, 6, 8, 8],
-        [1, 3, 2, 5, 4, 7, 6, 9],
-    ]
+def test_plot_scale_dispersion_accepts_model_result(tmp_path: Path) -> None:
+    model_result = {
+        "window_size": 2,
+        "model_family": "poisson",
+        "fitted_means": [8.0, 10.0, 12.0],
+        "diagnostics": {
+            "pearson_dispersion": 1.05,
+            "pearson_dispersion_lower": 0.75,
+            "pearson_dispersion_upper": 1.25,
+        },
+    }
     output_path = tmp_path / "scale_dispersion.png"
 
     figure = plot_scale_dispersion(
-        daily_counts=daily_counts,
-        candidate_windows=[1, 2, 4],
+        model_result=model_result,
         output_path=output_path,
     )
 
     assert output_path.exists()
-    assert figure.axes[0].get_xlabel() == "Between-slot mean count"
-    assert figure.axes[0].get_ylabel() == "Between-day slot variance"
-    assert len(figure.axes[0].collections) >= 3
+    assert figure.axes[0].get_xlabel() == "Fitted conditional mean count (model scale)"
+    assert figure.axes[0].get_ylabel() == "Held-out Pearson dispersion (phi_P)"
+    assert len(figure.axes[0].collections) >= 1
+    assert figure._count_ts_window_selector_scale_dispersion["dispersion_statistic"] == "held_out_pearson_phi_P"
 
 
 def test_active_window_rejection_recommends_hurdle_model_with_audit() -> None:

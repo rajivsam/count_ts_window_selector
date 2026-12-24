@@ -1,6 +1,6 @@
 [project]
 name = "count-ts-window-selector"
-version = "0.8.0"
+version = "0.9.0"
 description = "Select Poisson-compatible time windows for higher-event-rate count time series."
 readme = "README.md"
 authors = [
@@ -17,11 +17,20 @@ dependencies = [
 count-ts-window-selector = "count_ts_window_selector:main"
 
 [build-system]
-requires = ["uv_build>=0.12.0,<0.13.0"]
-build-backend = "uv_build"
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["count_ts_window_selector*"]
 
 [dependency-groups]
 dev = [
+    "build>=1.2.2",
+    "twine>=6.1.0",
     "ipykernel>=6.29.0",
     "matplotlib>=3.7,<3.8",
     "nbclient>=0.10.0",

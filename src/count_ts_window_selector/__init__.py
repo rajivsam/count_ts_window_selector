@@ -2709,6 +2709,8 @@ def plot_scale_dispersion(
     *,
     daily_counts: Sequence[Sequence[float] | np.ndarray] | np.ndarray | None = None,
     candidate_windows: Sequence[int] | Iterable[int] | None = None,
+    model_result: Mapping[str, Any] | None = None,
+    model_results: Sequence[Mapping[str, Any]] | np.ndarray | None = None,
     active_window: Sequence[time | str] | Mapping[str, time | str] | None = None,
     start_date: datetime | date | str | None = None,
     horizon_window: timedelta | int | float | str | None = None,
@@ -2720,39 +2722,75 @@ def plot_scale_dispersion(
     title: str | None = None,
     show: bool = False,
 ) -> Any:
-    """Plot slot mean counts against between-day slot variance by micro-window width.
+    """Plot fitted model scale against held-out Pearson dispersion.
 
-    The horizontal scale is the mean count in a micro-window slot. The vertical
-    scale is the sample variance across complete operating days at that slot.
-    The reference line is the Poisson benchmark, variance equal to mean.
+    The horizontal scale is the fitted conditional mean count. The vertical scale
+    is the held-out Pearson dispersion estimate, ``phi_P``. The horizontal
+    reference line is ``phi_P = 1`` under equidispersion.
 
-    Supply either timestamp data with ``active_window`` and ``candidate_windows``,
-    or already aggregated ``daily_counts`` with ``candidate_windows``.  In direct
-    daily-count mode, each row is one complete active day.
+    Supply one or more fit results, timestamp data plus candidate windows, or
+    already aggregated daily counts plus candidate windows.
     """
 
-    if candidate_windows is None:
-        raise ValueError("candidate_windows must contain at least one positive width.")
+    if model_result is not None and model_results is not None:
+        raise ValueError("Supply model_result or model_results, not both.")
     if not 0.0 < confidence_level < 1.0:
         raise ValueError("confidence_level must be between 0 and 1.")
 
     widths: list[int] = []
-    for candidate in candidate_windows:
-        try:
-            width = int(candidate)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("candidate_windows must contain positive integers.") from exc
-        if isinstance(candidate, bool) or float(candidate) != width or width <= 0:
-            raise ValueError("candidate_windows must contain positive integers.")
-        widths.append(width)
-    widths = sorted(set(widths))
-    if not widths:
+    if candidate_windows is not None:
+        for candidate in candidate_windows:
+            try:
+                width = int(candidate)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("candidate_windows must contain positive integers.") from exc
+            if isinstance(candidate, bool) or float(candidate) != width or width <= 0:
+                raise ValueError("candidate_windows must contain positive integers.")
+            widths.append(width)
+        widths = sorted(set(widths))
+    if candidate_windows is not None and not widths:
         raise ValueError("candidate_windows must contain at least one positive width.")
 
     matrices: dict[int, np.ndarray] = {}
     window_identity: dict[str, Any] = {}
+    model_points: list[dict[str, Any]] = []
 
-    if data is not None:
+    supplied_models = []
+    if model_result is not None:
+        supplied_models = [model_result]
+    elif model_results is not None:
+        supplied_models = list(model_results)
+
+    if supplied_models:
+        for result_index, supplied in enumerate(supplied_models):
+            result = supplied.get("model_result", supplied)
+            diagnostics = result.get("diagnostics", {})
+            pearson_dispersion = diagnostics.get("pearson_dispersion")
+            if pearson_dispersion is None:
+                pearson_dispersion = result.get("variance_report", {}).get("pearson_dispersion")
+            if pearson_dispersion is None:
+                continue
+            fitted_means = np.asarray(result.get("fitted_means", []), dtype=float)
+            conditional_mean = result.get("conditional_mean", {})
+            fitted_summary = conditional_mean.get("fitted_mean_summary", {})
+            scale = (
+                float(fitted_summary["mean"])
+                if "mean" in fitted_summary
+                else float(np.mean(fitted_means)) if fitted_means.size else 0.0
+            )
+            width = result.get("window_size")
+            if width is None:
+                width = result.get("variance_report", {}).get("window_identity", {}).get("micro_window")
+            model_points.append({
+                "index": result_index,
+                "window_size": None if width is None else int(width),
+                "scale": scale,
+                "pearson_dispersion": float(pearson_dispersion),
+                "lower": diagnostics.get("pearson_dispersion_lower"),
+                "upper": diagnostics.get("pearson_dispersion_upper"),
+                "model_family": result.get("model_family"),
+            })
+    elif data is not None:
         if active_window is None:
             raise ValueError("active_window is required when data is supplied.")
         evaluation = evaluate_horizon(
@@ -2805,10 +2843,33 @@ def plot_scale_dispersion(
                 for day_counts in base_matrix
             ])
 
-    if not matrices:
-        raise CandidateWindowError(
-            "No candidate micro-window divides the active-period base grid evenly."
-        )
+    if not supplied_models:
+        if daily_counts is not None and data is None:
+            pass
+        if not matrices:
+            raise CandidateWindowError(
+                "No candidate micro-window divides the active-period base grid evenly."
+            )
+        for width, matrix in matrices.items():
+            fitted = fit_window_count_model(
+                matrix,
+                window_size=1,
+            )
+            if fitted.get("status") != "recommended":
+                continue
+            diagnostics = fitted.get("diagnostics", {})
+            pearson_dispersion = diagnostics.get("pearson_dispersion")
+            fitted_means = np.asarray(fitted.get("fitted_means", []), dtype=float)
+            if pearson_dispersion is not None:
+                model_points.append({
+                    "index": len(model_points),
+                    "window_size": width,
+                    "scale": float(np.mean(fitted_means)) if fitted_means.size else 0.0,
+                    "pearson_dispersion": float(pearson_dispersion),
+                    "lower": diagnostics.get("pearson_dispersion_lower"),
+                    "upper": diagnostics.get("pearson_dispersion_upper"),
+                    "model_family": fitted.get("model_family"),
+                })
 
     try:
         import matplotlib.pyplot as plt
@@ -2817,31 +2878,41 @@ def plot_scale_dispersion(
             "plot_scale_dispersion requires matplotlib; install the project dev dependencies."
         ) from exc
 
+    if not model_points:
+        raise ValueError("No model-estimated Pearson dispersion values are available.")
+
     figure, axis = plt.subplots(figsize=(8.5, 6.5))
-    all_means: list[float] = []
-
     palette = plt.colormaps["tab10"]
-    for index, (width, matrix) in enumerate(matrices.items()):
-        slot_means = np.mean(matrix, axis=0)
-        slot_variances = np.var(matrix, axis=0, ddof=1)
-        all_means.extend(slot_means.tolist())
+    confidence_bounds: list[float] = []
+
+    for point in model_points:
+        width = point["window_size"]
+        label = f"W={width}" if width is not None else str(point["model_family"] or "fit")
         axis.scatter(
-            slot_means,
-            slot_variances,
-            s=38,
-            alpha=0.78,
-            color=palette(index % 10),
-            label=f"W={width}",
+            point["scale"],
+            point["pearson_dispersion"],
+            s=52,
+            alpha=0.85,
+            color=palette(point["index"] % 10),
+            label=label,
         )
+        if point["lower"] is not None:
+            confidence_bounds.append(float(point["lower"]))
+        if point["upper"] is not None:
+            confidence_bounds.append(float(point["upper"]))
 
-    if all_means:
-        maximum_mean = max(max(all_means), 1.0)
-        reference = np.linspace(0.0, maximum_mean, 200)
-        axis.plot(reference, reference, linestyle="--", linewidth=1.5, color="0.25", label="Poisson: V=mean")
+    dispersion_values = [float(point["pearson_dispersion"]) for point in model_points]
+    dispersion_bounds = dispersion_values + confidence_bounds
+    axis.axhline(1.0, linestyle="--", linewidth=1.5, color="0.25", label="Equidispersion: phi_P=1")
 
-    axis.set_title(title or "Scale-Dispersion Plot")
-    axis.set_xlabel("Between-slot mean count")
-    axis.set_ylabel("Between-day slot variance")
+    if confidence_bounds:
+        lower = min(confidence_bounds)
+        upper = max(confidence_bounds)
+        axis.axhspan(lower, upper, color="0.75", alpha=0.18, label="Pearson dispersion confidence band")
+
+    axis.set_title(title or "Model Scale-Dispersion Plot")
+    axis.set_xlabel("Fitted conditional mean count (model scale)")
+    axis.set_ylabel("Held-out Pearson dispersion (phi_P)")
     axis.grid(alpha=0.25)
     axis.legend(loc="best")
     figure.tight_layout()
@@ -2858,6 +2929,9 @@ def plot_scale_dispersion(
         "candidate_windows": widths,
         "confidence_level": confidence_level,
         "identity": window_identity,
+        "model_points": model_points,
+        "dispersion_statistic": "held_out_pearson_phi_P",
+        "scale_statistic": "fitted_conditional_mean",
     }
     return figure
 
