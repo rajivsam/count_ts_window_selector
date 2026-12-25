@@ -69,6 +69,26 @@ def test_select_time_window_processes_candidate_windows() -> None:
     assert all({"window_size", "fano_factor", "fano_lower", "fano_upper"}.issubset(result) for result in results)
 
 
+def test_variance_reports_use_two_component_model() -> None:
+    report = report_window_variance(
+        [1, 2, 20, 21, 80],
+        fitted_means=[2, 2, 20, 20, 50],
+        model_family="negative_binomial",
+    )
+
+    components = report["two_component_variance"]
+    assert set(components) >= {
+        "within_day_variance",
+        "between_days_variance",
+        "total_variance",
+    }
+    assert components["total_variance"] == (
+        components["within_day_variance"]
+        + components["between_days_variance"]
+    )
+    assert report["finite_sample_decomposition"]["variance_model"] == "within_day_and_between_days"
+
+
 def test_report_window_variance_includes_exact_and_conservative_tail_corrections() -> None:
     report = report_window_variance(
         [1, 2, 20, 21, 80],
@@ -1199,6 +1219,9 @@ def test_predictive_evaluation_and_ledger_api() -> None:
         np.asarray([[9.5, 10.0], [9.5, 11.0]]),
     )
     assert len(ledger["bucket_mse"]) == 2
+    assert ledger["variance_model"] == "within_day_and_between_days"
+    assert len(ledger["within_day_variance"]) == 2
+    assert len(ledger["between_days_variance"]) == 2
 
 
 def test_prequential_forecast_evaluation() -> None:

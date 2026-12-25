@@ -10,15 +10,15 @@ The primary API re-estimates a macro horizon `H`, micro-window `W`, and model fa
 2. Build complete zero-filled hourly counts inside that window.
 3. Reset micro-window partitions and same-day autoregressive history at each active-period boundary.
 4. Retain equidispersed candidates through the Poisson Fano branch.
-5. Fit GPy Poisson-Laplace Gaussian-process candidates with same-day Markov lag features; route residual overdispersion to the moment-based NB fallback.
+5. Fit GPy Poisson-Laplace Gaussian-process candidates with same-day Markov lag features; route residual overdispersion to moment-based NB and underdispersion to GP1.
 6. Report underdispersion explicitly instead of forcing an NB fit.
 7. Select the narrowest model-valid `W`, then apply the configured H tie-break.
-8. Return the model family, GP/AR diagnostics, direct sample variance, NB estimate, tail-corrected bounds, and daily table.
+8. Return the model family, GP/AR diagnostics, direct sample variance, within-day and between-days variance, tail-corrected bounds, and daily table.
 9. Advance by `roll_step` and refit every component independently.
 
 A previous increment's H, W, model family, Markov order, GP parameters, or dispersion estimate is not carried forward. `no_reliable_pair` occurs only when every candidate fails a required suitability, coverage, model-fit, residual, tail-support, or variance validation gate.
 
-The detailed executable examples for active-window screening, two-increment selection, model-family reporting, largest-valid-W illustration, variance bounds, and daily tables are in [notebooks/api_overview.ipynb](notebooks/api_overview.ipynb). The complete statistical specification is in [documentation/count_data_modeling_design.md](documentation/count_data_modeling_design.md).
+The detailed executable examples for active-window screening, two-increment selection, model-family reporting, largest-valid-W illustration, variance bounds, and daily tables are in [notebooks/api_overview.ipynb](notebooks/api_overview.ipynb). The complete statistical specification is in [documentation/consolidated_doc.md](documentation/consolidated_doc.md).
 
 ## Installation
 
@@ -79,9 +79,9 @@ Useful increment fields are:
 - `increment_index` and `requested_start_date`;
 - `candidate_audit` for every candidate `H` and W model branch;
 - `candidate_pairs` for every model-valid `(H, W)` pair;
-- `model_family`: currently `poisson` or `negative_binomial` (`quasi_poisson` remains a planned separately selectable family);
+- `model_family`: `poisson`, `negative_binomial`, or `generalized_poisson` (`quasi_poisson` remains a planned separately selectable family);
 - `model_result`, selected Markov order, and GP diagnostics;
-- `variance_report`, including direct sample variance, NB estimate, exact tail correction, and conservative bound;
+- `variance_report`, including direct sample variance, NB or GP1 estimate, `within_day_variance`, `between_days_variance`, exact tail correction, and conservative bound;
 - `macro_window`, `macro_start_date`, and `macro_end_date`;
 - `recommended_window` and `daily_table`.
 
@@ -100,6 +100,7 @@ variance_report = report_window_variance(
     selection_config=WindowSelectionConfig(min_windows=2),
 )
 print(variance_report["raw_sample"])
+print(variance_report["two_component_variance"])
 ```
 
 For detailed, executable Seattle and Olist examples, including the package-native narrowest-W result and a largest-valid-W illustration, use [notebooks/api_overview.ipynb](notebooks/api_overview.ipynb).
@@ -124,7 +125,7 @@ print(result["markov_order"])
 print(result["variance_report"])
 ```
 
-`daily_counts` contains one equal-length base-resolution array per complete active day. AR history never crosses a day boundary. Fitted candidates currently report `poisson` or `negative_binomial`; a separately selectable quasi-Poisson model remains planned.
+`daily_counts` contains one equal-length base-resolution array per complete active day. AR history never crosses a day boundary. Fitted candidates report `poisson`, `negative_binomial`, or `generalized_poisson` according to held-out residual dispersion. A separately selectable quasi-Poisson model remains planned.
 
 ## Direct Variance Report
 
@@ -140,10 +141,18 @@ report = report_window_variance(
 )
 
 print(report["raw_sample"])
+print(report["two_component_variance"])
 print(report["finite_sample_decomposition"])
 ```
 
-The report separates direct sample variance, NB conditional/total variance, the exact empirical tail correction, the tight tail-corrected bound, and the conservative bound. Population-bound fields are `unidentified` unless explicit tail assumptions are supplied.
+The report keeps direct sample variance separate from model-adjusted variance. The primary model-adjusted decomposition has two components:
+
+- `within_day_variance`: conditional count variability plus latent GP uncertainty within the active-day slots.
+- `between_days_variance`: variation of fitted daily or bucket trajectories across complete days.
+
+Their sum is `total_variance`. Branch-specific NB and GP1 details, exact empirical tail corrections, tight and conservative bounds, and bootstrap fields remain available in `finite_sample_decomposition` and `uncertainty`. Population-bound fields are `unidentified` unless explicit tail assumptions are supplied.
+
+The older `four_component_variance` field remains available only as a deprecated compatibility alias.
 
 ## Count-Series API
 
@@ -248,7 +257,7 @@ if selected is not None:
     )
 ```
 
-`selected_window` is ranked by dispersion deviation from 1, confidence-band width, and window length. It is a lower-level Fano diagnostic only. The operational rolling API evaluates every supplied H/W, attempts the GP/AR/NB fallback for suitable overdispersed candidates, and selects the narrowest model-valid W.
+`selected_window` is ranked by dispersion deviation from 1, confidence-band width, and window length. It is a lower-level Fano diagnostic only. The operational rolling API evaluates every supplied H/W, fits retained GP/AR candidates, routes overdispersion through moment-based NB and underdispersion through GP1, and selects the narrowest model-valid W.
 
 The selected-window TSEDA CSV is saved with `window_midpoint` and
 `arrival_intensity` columns. The midpoint represents the temporal center of
@@ -307,13 +316,17 @@ ledger = report_bias_variance_ledger(
     fitted_means,
     gp_variances,
     count_variances,
+    within_day_variances=within_day_variances,
+    between_days_variances=between_days_variances,
 )
 prequential = evaluate_prequential_forecasts(observations, trajectory_forecasts)
 fit_rows = export_fit_artifacts(fit_result, output_path="fit_artifacts.csv")
 ```
 
 These APIs evaluate and export forecasts without changing the package-selected
-`H`, `W`, Markov order, model family, or variance report.
+`H`, `W`, Markov order, model family, or variance report. The ledger reports
+`within_day_variance` and `between_days_variance` alongside systematic bias and
+the empirical MSE-to-accounted-variance ratio.
 
 The same export supports two-stage output: supply the selected macro-horizon's
 `start_date` and `horizon_window` along with its selected micro-window. Omit

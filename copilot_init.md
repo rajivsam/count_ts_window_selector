@@ -145,7 +145,7 @@ Each increment contains:
 - `recommended_window`, `micro_recommendation`, and `w_selection_method` (`equidispersion` or `minimum F(H,W)`);
 - `model_family`: `poisson`, `negative_binomial`, or `generalized_poisson`;
 - `model_result`: Markov order, GP diagnostics, fitted means, and rejection codes;
-- `variance_report`: raw sample variance plus Poisson/NB/GP1 model-adjusted dispersion, four-component variance, and complete-day bootstrap fields;
+- `variance_report`: raw sample variance plus Poisson/NB/GP1 model-adjusted dispersion, two-component variance (`within_day_variance` and `between_days_variance`), and complete-day bootstrap fields;
 - `candidate_audit` for every candidate H and W, including screen eligibility, retention, and W selection method;
 - `candidate_pairs` for every model-valid `(H, W)`;
 - `daily_table`, or `None` only when no model-valid pair remains;
@@ -168,7 +168,7 @@ report = report_window_variance(
 )
 ```
 
-`evaluate_horizon`, `tune_horizon_windows`, `recommend_optimal_horizon`, and `recommend_optimal_micro_window` remain lower-level or exploratory APIs. `fit_window_count_model` is the direct GP/AR/NB fitting API for already aggregated daily active-window counts.
+`evaluate_horizon`, `tune_horizon_windows`, `recommend_optimal_horizon`, and `recommend_optimal_micro_window` remain lower-level or exploratory APIs. `fit_window_count_model` is the direct GP/AR fitting API for already aggregated daily active-window counts; it applies held-out residual routing to Poisson, moment-based NB, or Generalized Poisson GP1.
 
 ## Data conventions
 - normalized timestamp datasets are single-column CSV files with a `timestamp` column
@@ -199,7 +199,7 @@ report = report_window_variance(
 - underdispersed residuals route to Generalized Poisson GP1, not a rejection branch
 - complete-day bootstrap replicates resample held-out `(Y, mu_hat, f_hat, sigma_f2)` tuples
 - each bootstrap alpha is clamped at zero; fewer than 5% positive replicates downgrade the candidate to Poisson
-- NB fitting reports Markov order, convergence diagnostics, fitted means, uncertainty, the four-component variance decomposition, and bootstrap status
+- NB fitting reports Markov order, convergence diagnostics, fitted means, uncertainty, the within-day/between-days variance decomposition, and bootstrap status
 - native package policy uses 1-SE base-grid LogS: narrowest valid W, then shortest supporting H
 - `no_reliable_pair` occurs only when every `(H, W)` fails boundary, suitability, coverage, model-fit, residual, bootstrap, or variance-validation gates
 - `roll_step` defaults to one positive whole calendar day
@@ -212,10 +212,10 @@ report = report_window_variance(
 - `recommended_window` is the native narrowest 1-SE model-valid W; it is not a closeness-to-one Fano ranking
 - `w_selection_method` reports `equidispersion` or `minimum F(H,W)` and is required for selected rolling increments
 - NB increments expose `model_result["markov_order"]`, `model_result["diagnostics"]`, and `variance_report`
-- the variance report distinguishes Poisson sampling, dispersion, GP epistemic variance, systematic trajectory variance, and bootstrap bounds
+- the primary `variance_report` fields are `two_component_variance` and `finite_sample_decomposition`; they distinguish `within_day_variance` (conditional count variability plus latent fit uncertainty) from `between_days_variance` (variation of fitted daily trajectories), plus branch-specific bounds and bootstrap status
 - complete-day bootstrap status is `computed`, `computed_downgraded_to_poisson`, `insufficient_day_groups`, or `observation_day_ids_unavailable`
 - positive-alpha fraction is reported for NB bootstrap replicates
-- raw sample variance and the four-component model-adjusted variance are separate quantities
+- raw sample variance and the two-component model-adjusted variance are separate quantities; `four_component_variance` is retained only as a deprecated compatibility alias
 - `model_family="generalized_poisson"` means residual underdispersion is represented operationally, not mechanistically
 - `model_family="poisson"` means local equidispersion compatibility, not proof of homogeneity or independence
 - `model_family="negative_binomial"` is an operational overdispersion model, not proof of a Gamma-Poisson mechanism
@@ -267,11 +267,11 @@ Current empirical manuscript facts:
 - Current London 2024 H1 results select $H=14$ days and $W=1$ hour in both increments; both use `equidispersion`.
 - London is a full-day `[00:00,24:00)` active period in the H1 screen, with 180 complete days and zero outside-event proportion.
 - The largest-valid-$W$ illustration selects $W=10$ hours for Seattle, $W=17$ hours for Olist, and $W=12$ hours for London under $H=30$ days. These are illustrations, not native package recommendations.
-- London Poisson variance uses the four-component model-adjusted decomposition: Poisson sampling plus GP epistemic and trajectory variance components, with zero dispersion excess.
+- London Poisson variance uses the two-component model-adjusted decomposition: within-day count and latent uncertainty plus between-days trajectory variation, with zero dispersion excess.
 - A complete empirical Randomized PIT, log-score, energy-score, Diebold-Mariano, and shape-diagnostics run is not yet executed for all three datasets. Manuscript text must label these as future/required validation until results exist.
 - The prequential benchmark plan evaluates $R=30$ consecutive increments with $s_R=1$ day per dataset: 300 hourly observations for Seattle, 510 for Olist, and 720 for London. Consecutive origins overlap, so Energy Score differences use Newey-West HAC variance with the Harvey-Leybourne-Newbold small-sample adjustment. Discrete predictive distributions use GPy Laplace latent-intensity draws followed by Poisson, moment-based NB, or GP1 count sampling according to the active branch.
 
-Keep all manuscript drafts aligned with Section 2's implementation: discretization as a count-process variance-bounding choice, stratified Fano with equidispersion-first per-H minimum-F fallback, additive GPy Poisson-Laplace conditional-mean quasi-likelihood GP, moment-based NB fallback, GP1 underdispersion branch, strictly held-out Pearson dispersion and alpha estimation, complete-day bootstrap with clamped alpha and Poisson downgrade, four-component variance decomposition, and native 1-SE $W$/$H$ selection. Coarse W candidates must be disaggregated to and scored on the base grid, so smoothing alone cannot justify their selection. Report mean wall-clock runtime per rolling origin, hardware, and software when publishing computational-tractability evidence for \(n_{H,W}\le720\). GPy supplies fitted count-scale means and Laplace posterior uncertainty; do not describe the NB branch as exact GPy NB-likelihood inference or a log-plus-one/sklearn Gaussian regression.
+Keep all manuscript drafts aligned with Section 2's implementation: discretization as a count-process variance-bounding choice, stratified Fano with equidispersion-first per-H minimum-F fallback, additive GPy Poisson-Laplace conditional-mean quasi-likelihood GP, moment-based NB fallback, GP1 underdispersion branch, strictly held-out Pearson dispersion and alpha estimation, complete-day bootstrap with clamped alpha and Poisson downgrade, within-day/between-days variance decomposition, and native 1-SE $W$/$H$ selection. Coarse W candidates must be disaggregated to and scored on the base grid, so smoothing alone cannot justify their selection. Report mean wall-clock runtime per rolling origin, hardware, and software when publishing computational-tractability evidence for \(n_{H,W}\le720\). GPy supplies fitted count-scale means and Laplace posterior uncertainty; do not describe the NB branch as exact GPy NB-likelihood inference or a log-plus-one/sklearn Gaussian regression.
 
 # Quick validation commands
 ```bash
@@ -312,7 +312,7 @@ This project targets higher-event-rate count data. Sparse or zero-heavy series s
 The implemented rolling workflow evaluates every `(H, W)` independently, uses slot-stratified Fano to retain all equidispersed widths per H or one minimum-F fallback, fits only retained additive GPy Poisson-Laplace GP/AR candidates, routes residual over/underdispersion through NB/GP1, applies clamped held-out complete-day bootstrap logic, and returns `no_reliable_pair` only after all candidates fail. The native selection policy is 1-SE base-grid LogS across retained model-valid pairs, narrowest valid W, then shortest supporting H. Every recommended increment reports `w_selection_method` as `equidispersion` or `minimum F(H,W)`.
 
 Current status boundaries:
-- implemented: active-window screen, slot-stratified Fano, per-H equidispersion-first/minimum-F fallback, W-selection provenance, same-day boundary-masked AR features, Markov-order search, additive GPy 1.13.1 Poisson-Laplace fitting, moment-based NB fallback, Generalized Poisson GP1 routing, held-out complete-day bootstrap with alpha clamping and Poisson downgrade, four-component variance reports, and 1-SE LogS pair selection
+- implemented: active-window screen, slot-stratified Fano, per-H equidispersion-first/minimum-F fallback, W-selection provenance, same-day boundary-masked AR features, Markov-order search, additive GPy 1.13.1 Poisson-Laplace fitting, moment-based NB fallback, Generalized Poisson GP1 routing, held-out complete-day bootstrap with alpha clamping and Poisson downgrade, within-day/between-days variance reports, and 1-SE LogS pair selection
 - manuscript Section 5: practitioner guidance for active-window $A$, candidate-horizon $H$, and statistically constrained micro-window $W$, limitations, conclusion, and software availability
 - planned: exact count-likelihood GP, separately selectable quasi-Poisson family, mutual-information-based nonlinear order selection, automatic population-tail moment estimation, and complete row-level residual/profile export for independent client tooling
 

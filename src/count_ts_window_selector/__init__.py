@@ -613,12 +613,30 @@ def report_window_variance(
         "uncertainty": {"bootstrap_status": "not_computed"},
     }
     if fitted_means is None:
+        within_day_variance = float(raw_sample["mean_count"])
+        between_days_variance = float(raw_sample["variance"] - raw_sample["mean_count"])
+        between_days_variance = max(0.0, between_days_variance)
+        two_component_variance = {
+            "within_day_variance": within_day_variance,
+            "between_days_variance": between_days_variance,
+            "total_variance": within_day_variance + between_days_variance,
+            "interpretation": "within-day combines count variability and latent fit uncertainty; between-days captures variation in the fitted daily trajectory",
+        }
+        report["two_component_variance"] = two_component_variance
+        report["finite_sample_decomposition"] = {
+            "within_day_variance": within_day_variance,
+            "between_days_variance": between_days_variance,
+            "total_variance": two_component_variance["total_variance"],
+            "variance_model": "within_day_and_between_days",
+            "interpretation": two_component_variance["interpretation"],
+        }
         report["four_component_variance"] = {
             "poisson_sampling": float(raw_sample["mean_count"]),
             "dispersion_component": 0.0,
             "gp_epistemic_variance": 0.0,
-            "trajectory_variance": float(raw_sample["variance"] - raw_sample["mean_count"]),
-            "total": float(raw_sample["variance"]),
+            "trajectory_variance": between_days_variance,
+            "total": two_component_variance["total_variance"],
+            "deprecated": True,
         }
         return report
 
@@ -651,7 +669,9 @@ def report_window_variance(
         trajectory_variance = float(np.var(means, ddof=1)) if means.size > 1 else 0.0
         poisson_sampling = float(np.mean(means))
         dispersion_component = float((phi_gp1 - 1.0) * poisson_sampling)
-        total = poisson_sampling + dispersion_component + gp_epistemic_variance + trajectory_variance
+        within_day_variance = poisson_sampling + dispersion_component + gp_epistemic_variance
+        between_days_variance = trajectory_variance
+        total = within_day_variance + between_days_variance
         report["model_adjusted_status"] = "estimated"
         report["model_family"] = "generalized_poisson"
         report["gp1_fit"] = {
@@ -661,19 +681,31 @@ def report_window_variance(
             "converged": True,
             "identifiability_passed": True,
         }
+        two_component_variance = {
+            "within_day_variance": within_day_variance,
+            "between_days_variance": between_days_variance,
+            "total_variance": total,
+            "interpretation": "within-day combines count variability and latent fit uncertainty; between-days captures variation in the fitted daily trajectory",
+        }
+        report["two_component_variance"] = two_component_variance
         report["four_component_variance"] = {
             "poisson_sampling": poisson_sampling,
             "dispersion_component": dispersion_component,
             "gp_epistemic_variance": gp_epistemic_variance,
             "trajectory_variance": trajectory_variance,
             "total": total,
+            "deprecated": True,
         }
         report["finite_sample_decomposition"] = {
+            "within_day_variance": within_day_variance,
+            "between_days_variance": between_days_variance,
+            "total_variance": total,
+            "variance_model": "within_day_and_between_days",
+            "interpretation": two_component_variance["interpretation"],
             "dispersion_component": dispersion_component,
             "poisson_sampling": poisson_sampling,
             "gp_epistemic_variance": gp_epistemic_variance,
             "trajectory_variance": trajectory_variance,
-            "total_variance": total,
         }
         report["uncertainty"] = {
             "bootstrap_status": "not_computed",
@@ -747,12 +779,18 @@ def report_window_variance(
         )
         population_bound_status = "conservative_assumption_supplied"
 
+    within_day_variance = poisson_sampling + dispersion_component + gp_epistemic_variance
+    between_days_variance = trajectory_variance
     decomposition = {
+        "within_day_variance": within_day_variance,
+        "between_days_variance": between_days_variance,
+        "total_variance": within_day_variance + between_days_variance,
+        "variance_model": "within_day_and_between_days",
+        "interpretation": "within-day combines count variability and latent fit uncertainty; between-days captures variation in the fitted daily trajectory",
         "poisson_sampling": poisson_sampling,
         "dispersion_component": dispersion_component,
         "gp_epistemic_variance": gp_epistemic_variance,
         "trajectory_variance": trajectory_variance,
-        "total_variance": float(poisson_sampling + dispersion_component + gp_epistemic_variance + trajectory_variance),
         "truncation_policy": "empirical_quantile",
         "tail_policy": "exact_empirical",
         "selected_threshold_M": threshold,
@@ -799,6 +837,12 @@ def report_window_variance(
         "identifiability_passed": True,
     }
     report["finite_sample_decomposition"] = decomposition
+    report["two_component_variance"] = {
+        "within_day_variance": decomposition["within_day_variance"],
+        "between_days_variance": decomposition["between_days_variance"],
+        "total_variance": decomposition["total_variance"],
+        "interpretation": decomposition["interpretation"],
+    }
     uncertainty: dict[str, Any] = {
         "bootstrap_method": "complete_observation_day",
         "bootstrap_replicates_requested": config.bootstrap_replicates,
@@ -923,15 +967,29 @@ def report_window_variance(
                 + gp_epistemic_variance
                 + clamped_trajectory_variance
             )
+            clamped_within_day_variance = clamped_poisson_sampling + gp_epistemic_variance
+            clamped_two_component_variance = {
+                "within_day_variance": clamped_within_day_variance,
+                "between_days_variance": clamped_trajectory_variance,
+                "total_variance": clamped_within_day_variance + clamped_trajectory_variance,
+                "interpretation": "within-day combines count variability and latent fit uncertainty; between-days captures variation in the fitted daily trajectory",
+            }
+            report["two_component_variance"] = clamped_two_component_variance
             report["four_component_variance"] = {
                 "poisson_sampling": clamped_poisson_sampling,
                 "dispersion_component": 0.0,
                 "gp_epistemic_variance": gp_epistemic_variance,
                 "trajectory_variance": clamped_trajectory_variance,
                 "total": clamped_total,
+                "deprecated": True,
             }
             report["finite_sample_decomposition"].update(
                 {
+                    "within_day_variance": clamped_within_day_variance,
+                    "between_days_variance": clamped_trajectory_variance,
+                    "total_variance": clamped_two_component_variance["total_variance"],
+                    "variance_model": "within_day_and_between_days",
+                    "interpretation": clamped_two_component_variance["interpretation"],
                     "dispersion_component": 0.0,
                     "poisson_sampling": clamped_poisson_sampling,
                     "gp_epistemic_variance": gp_epistemic_variance,
@@ -1320,18 +1378,29 @@ def fit_window_count_model(
             np.mean(np.square(fitted_means) * np.expm1(np.square(fitted_log_std)))
         )
         dispersion_component = float((pearson_dispersion - 1.0) * poisson_sampling)
+        within_day_variance = poisson_sampling + dispersion_component + gp_epistemic_variance
+        between_days_variance = trajectory_variance
+        total_variance = within_day_variance + between_days_variance
+        two_component_variance = {
+            "within_day_variance": within_day_variance,
+            "between_days_variance": between_days_variance,
+            "total_variance": total_variance,
+            "interpretation": "within-day combines count variability and latent fit uncertainty; between-days captures variation in the fitted daily trajectory",
+        }
         four_component_variance = {
             "poisson_sampling": poisson_sampling,
             "dispersion_component": dispersion_component,
             "gp_epistemic_variance": gp_epistemic_variance,
             "trajectory_variance": trajectory_variance,
-            "total": float(poisson_sampling + dispersion_component + gp_epistemic_variance + trajectory_variance),
+            "total": total_variance,
+            "deprecated": True,
         }
         underdispersion_report = {
             **full_sample_report,
             "model_sample_size": int(selected_counts.size),
             "model_adjusted_status": "estimated",
             "model_family": "generalized_poisson",
+            "two_component_variance": two_component_variance,
             "four_component_variance": four_component_variance,
             "gp1_fit": {
                 "lambda": gp1_lambda,
@@ -1350,13 +1419,17 @@ def fit_window_count_model(
             },
         }
         underdispersion_report["dispersion_family"] = "generalized_poisson"
-        underdispersion_report["law_of_total_variance"] = underdispersion_report.get("four_component_variance")
+        underdispersion_report["law_of_total_variance"] = underdispersion_report.get("two_component_variance")
         underdispersion_report["finite_sample_decomposition"] = {
+            "within_day_variance": within_day_variance,
+            "between_days_variance": between_days_variance,
+            "total_variance": total_variance,
+            "variance_model": "within_day_and_between_days",
+            "interpretation": two_component_variance["interpretation"],
             "dispersion_component": dispersion_component,
             "poisson_sampling": poisson_sampling,
             "gp_epistemic_variance": gp_epistemic_variance,
             "trajectory_variance": trajectory_variance,
-            "total_variance": four_component_variance["total"],
         }
         return {
             "status": "recommended",
@@ -3141,8 +3214,10 @@ def report_bias_variance_ledger(
     fitted_means: Sequence[Sequence[float] | np.ndarray] | np.ndarray,
     gp_variances: Sequence[Sequence[float] | np.ndarray] | np.ndarray | None = None,
     count_variances: Sequence[Sequence[float] | np.ndarray] | np.ndarray | None = None,
+    within_day_variances: Sequence[Sequence[float] | np.ndarray] | np.ndarray | None = None,
+    between_days_variances: Sequence[Sequence[float] | np.ndarray] | np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Build bucket-level MSE, bias, GP, count, and variance-ratio diagnostics."""
+    """Build bucket-level MSE, bias, within-day, and between-days diagnostics."""
 
     realized = np.asarray(observations, dtype=float)
     means = np.asarray(fitted_means, dtype=float)
@@ -3156,21 +3231,46 @@ def report_bias_variance_ledger(
     count = np.asarray(count_variances, dtype=float) if count_variances is not None else np.zeros_like(means)
     if gp.shape != means.shape or count.shape != means.shape:
         raise ValueError("gp_variances and count_variances must match fitted_means.")
-    gp_mean = np.mean(gp, axis=0)
-    count_mean = np.mean(count, axis=0)
-    accounted = bias_squared + gp_mean + count_mean
+
+    if within_day_variances is None:
+        within_day = gp + count
+    else:
+        within_day = np.asarray(within_day_variances, dtype=float)
+    if within_day.shape != means.shape:
+        raise ValueError("within_day_variances must match fitted_means.")
+
+    if between_days_variances is None:
+        between_days = np.zeros_like(means)
+        if means.shape[0] > 1:
+            between_days = np.broadcast_to(
+                np.var(means, axis=0, ddof=1)[np.newaxis, :],
+                means.shape,
+            ).copy()
+    else:
+        between_days = np.asarray(between_days_variances, dtype=float)
+    if between_days.shape != means.shape:
+        raise ValueError("between_days_variances must match fitted_means.")
+
+    within_day_mean = np.mean(within_day, axis=0)
+    between_days_mean = np.mean(between_days, axis=0)
+    accounted = bias_squared + within_day_mean + between_days_mean
     variance_ratio = np.divide(mse, accounted, out=np.zeros_like(mse), where=accounted > 0)
-    compression_ratio = np.divide(count_mean, gp_mean, out=np.zeros_like(count_mean), where=gp_mean > 0)
+    compression_ratio = np.divide(within_day_mean, between_days_mean, out=np.zeros_like(within_day_mean), where=between_days_mean > 0)
     bias_share = np.divide(bias_squared, mse, out=np.zeros_like(mse), where=mse > 0)
     return {
         "bucket_mse": mse.tolist(),
         "bias_squared": bias_squared.tolist(),
-        "gp_variance": gp_mean.tolist(),
-        "count_variance": count_mean.tolist(),
+        "within_day_variance": within_day_mean.tolist(),
+        "between_days_variance": between_days_mean.tolist(),
+        "variance_model": "within_day_and_between_days",
+        "variance_interpretation": "within-day is conditionally stochastic and latent-uncertainty variance; between-days is fitted mean variation across operating days",
+        "gp_variance": np.mean(gp, axis=0).tolist(),
+        "count_variance": np.mean(count, axis=0).tolist(),
         "accounted_variance": accounted.tolist(),
         "variance_accounting_ratio": variance_ratio.tolist(),
         "bias_share": bias_share.tolist(),
         "compression_to_estimation_ratio": compression_ratio.tolist(),
+        "between_days_to_within_day_ratio": np.divide(between_days_mean, within_day_mean, out=np.zeros_like(between_days_mean), where=within_day_mean > 0).tolist(),
     }
 
 
