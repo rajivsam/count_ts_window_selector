@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from count_ts_window_selector import (
@@ -1222,6 +1223,25 @@ def test_predictive_evaluation_and_ledger_api() -> None:
     assert ledger["variance_model"] == "within_day_and_between_days"
     assert len(ledger["within_day_variance"]) == 2
     assert len(ledger["between_days_variance"]) == 2
+
+
+def test_bias_variance_ledger_separates_empirical_and_model_components() -> None:
+    ledger = report_bias_variance_ledger(
+        np.asarray([[10.0], [12.0]]),
+        np.asarray([[9.0], [11.0]]),
+        within_day_variances=np.asarray([[1.0], [1.0]]),
+        between_days_variances=np.asarray([[2.0], [2.0]]),
+    )
+
+    assert ledger["bucket_mse"] == [1.0]
+    assert ledger["bias_squared"] == [1.0]
+    assert ledger["empirical_residual_variance"] == [0.0]
+    assert ledger["within_day_variance"] == [1.0]
+    assert ledger["between_days_variance"] == [2.0]
+    assert ledger["modeled_predictive_variance"] == [3.0]
+    assert ledger["accounted_variance"] == [3.0]
+    assert ledger["accounted_mse"] == [4.0]
+    assert ledger["variance_accounting_ratio"] == [0.25]
 
 
 def test_prequential_forecast_evaluation() -> None:

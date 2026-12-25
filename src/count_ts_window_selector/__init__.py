@@ -3231,6 +3231,10 @@ def report_bias_variance_ledger(
     count = np.asarray(count_variances, dtype=float) if count_variances is not None else np.zeros_like(means)
     if gp.shape != means.shape or count.shape != means.shape:
         raise ValueError("gp_variances and count_variances must match fitted_means.")
+    if np.any(~np.isfinite(gp)) or np.any(gp < 0):
+        raise ValueError("gp_variances must contain finite non-negative values.")
+    if np.any(~np.isfinite(count)) or np.any(count < 0):
+        raise ValueError("count_variances must contain finite non-negative values.")
 
     if within_day_variances is None:
         within_day = gp + count
@@ -3238,6 +3242,8 @@ def report_bias_variance_ledger(
         within_day = np.asarray(within_day_variances, dtype=float)
     if within_day.shape != means.shape:
         raise ValueError("within_day_variances must match fitted_means.")
+    if np.any(~np.isfinite(within_day)) or np.any(within_day < 0):
+        raise ValueError("within_day_variances must contain finite non-negative values.")
 
     if between_days_variances is None:
         between_days = np.zeros_like(means)
@@ -3250,12 +3256,32 @@ def report_bias_variance_ledger(
         between_days = np.asarray(between_days_variances, dtype=float)
     if between_days.shape != means.shape:
         raise ValueError("between_days_variances must match fitted_means.")
+    if np.any(~np.isfinite(between_days)) or np.any(between_days < 0):
+        raise ValueError("between_days_variances must contain finite non-negative values.")
 
     within_day_mean = np.mean(within_day, axis=0)
     between_days_mean = np.mean(between_days, axis=0)
-    accounted = bias_squared + within_day_mean + between_days_mean
-    variance_ratio = np.divide(mse, accounted, out=np.zeros_like(mse), where=accounted > 0)
-    compression_ratio = np.divide(within_day_mean, between_days_mean, out=np.zeros_like(within_day_mean), where=between_days_mean > 0)
+    empirical_residual_variance = np.maximum(mse - bias_squared, 0.0)
+    modeled_predictive_variance = within_day_mean + between_days_mean
+    accounted_mse = bias_squared + modeled_predictive_variance
+    variance_ratio = np.divide(
+        mse,
+        accounted_mse,
+        out=np.zeros_like(mse),
+        where=accounted_mse > 0,
+    )
+    within_to_between_ratio = np.divide(
+        within_day_mean,
+        between_days_mean,
+        out=np.zeros_like(within_day_mean),
+        where=between_days_mean > 0,
+    )
+    between_to_within_ratio = np.divide(
+        between_days_mean,
+        within_day_mean,
+        out=np.zeros_like(between_days_mean),
+        where=within_day_mean > 0,
+    )
     bias_share = np.divide(bias_squared, mse, out=np.zeros_like(mse), where=mse > 0)
     return {
         "bucket_mse": mse.tolist(),
@@ -3266,11 +3292,15 @@ def report_bias_variance_ledger(
         "variance_interpretation": "within-day is conditionally stochastic and latent-uncertainty variance; between-days is fitted mean variation across operating days",
         "gp_variance": np.mean(gp, axis=0).tolist(),
         "count_variance": np.mean(count, axis=0).tolist(),
-        "accounted_variance": accounted.tolist(),
+        "empirical_residual_variance": empirical_residual_variance.tolist(),
+        "modeled_predictive_variance": modeled_predictive_variance.tolist(),
+        "accounted_variance": modeled_predictive_variance.tolist(),
+        "accounted_mse": accounted_mse.tolist(),
         "variance_accounting_ratio": variance_ratio.tolist(),
         "bias_share": bias_share.tolist(),
-        "compression_to_estimation_ratio": compression_ratio.tolist(),
-        "between_days_to_within_day_ratio": np.divide(between_days_mean, within_day_mean, out=np.zeros_like(between_days_mean), where=within_day_mean > 0).tolist(),
+        "compression_to_estimation_ratio": within_to_between_ratio.tolist(),
+        "within_day_to_between_days_ratio": within_to_between_ratio.tolist(),
+        "between_days_to_within_day_ratio": between_to_within_ratio.tolist(),
     }
 
 

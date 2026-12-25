@@ -325,8 +325,9 @@ fit_rows = export_fit_artifacts(fit_result, output_path="fit_artifacts.csv")
 
 These APIs evaluate and export forecasts without changing the package-selected
 `H`, `W`, Markov order, model family, or variance report. The ledger reports
-`within_day_variance` and `between_days_variance` alongside systematic bias and
-the empirical MSE-to-accounted-variance ratio.
+`within_day_variance` and `between_days_variance` alongside squared systematic
+bias, empirical residual variance, modeled predictive variance, and an
+MSE-to-accounted-MSE diagnostic ratio.
 
 The same export supports two-stage output: supply the selected macro-horizon's
 `start_date` and `horizon_window` along with its selected micro-window. Omit
